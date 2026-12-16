@@ -56,7 +56,7 @@ export default function App() {
   // Load persisted IndexedDB handwriting bank on mount
   useEffect(() => {
     void loadHandwritingBank().then((loaded) => {
-      setBank(loaded);
+      setBank(current => current.glyphs.length ? current : loaded);
     });
   }, []);
 
@@ -276,6 +276,7 @@ export default function App() {
       <main className="flex-1 min-h-0 w-full max-w-full flex flex-col overflow-hidden select-text">
         {activeTab === 'conspect' && (
           <ConspectWorkspace
+            onReplaceBank={handleReplaceBank}
             text={text}
             onChangeText={handleTextChange}
             bank={bank}

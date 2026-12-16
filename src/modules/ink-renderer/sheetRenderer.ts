@@ -9,29 +9,24 @@ import {
   hasHandwrittenSymbolStroke,
 } from './symbolStrokeRenderer';
 
-// Cache tinted glyph offscreen canvases keyed by `${glyph.id}|${inkHex}`
-const tintedSpriteCache = new Map<string, HTMLCanvasElement>();
-const imagePromiseCache = new Map<string, Promise<HTMLImageElement>>();
+import { measureEnds, penLink } from './penLinks';
 
-function loadImage(dataUrl: string): Promise<HTMLImageElement> {
-  const existing = imagePromiseCache.get(dataUrl);
-  if (existing) return existing;
-  const p = new Promise<HTMLImageElement>((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = (e) => reject(e);
-    img.src = dataUrl;
-  });
-  imagePromiseCache.set(dataUrl, p);
-  return p;
+// Bank imports may reuse IDs. Let unused samples and their canvases be collected.
+const tintedSpriteCache = new WeakMap<GlyphSample, Map<string, HTMLCanvasElement>>();
+async function loadImage(dataUrl: string) {
+  const img = new Image();
+  img.src = dataUrl;
+  await img.decode();
+  return img;
 }
 
 async function getTintedGlyphCanvas(
   glyph: GlyphSample,
   inkHex: string
 ): Promise<HTMLCanvasElement | null> {
-  const cacheKey = `${glyph.id}|${inkHex}`;
-  const cached = tintedSpriteCache.get(cacheKey);
+  const palette = tintedSpriteCache.get(glyph) ?? new Map<string, HTMLCanvasElement>();
+  tintedSpriteCache.set(glyph, palette);
+  const cached = palette.get(inkHex);
   if (cached) return cached;
 
   try {
@@ -60,10 +55,8 @@ async function getTintedGlyphCanvas(
     }
     ctx.putImageData(imgData, 0, 0);
 
-    if (tintedSpriteCache.size > 1500) {
-      tintedSpriteCache.clear();
-    }
-    tintedSpriteCache.set(cacheKey, canvas);
+    if (palette.size >= 4) palette.delete(palette.keys().next().value!);
+    palette.set(inkHex, canvas);
     return canvas;
   } catch {
     return null;
@@ -126,7 +119,7 @@ function renderComposedLine(
   pxPerMm: number,
   baseFontFamily: string,
   rng: () => number,
-  options: { inTableCell?: boolean; isTableHeader?: boolean; maxRightPx?: number } = {}
+  options: { inTableCell?: boolean; isTableHeader?: boolean; lineStep?: number } = {}
 ): void {
   if (line.blockKind === 'blank') return;
 
@@ -162,7 +155,7 @@ function renderComposedLine(
     const markerChars = Array.from(line.marker);
     const markerSprites = markerChars.map((ch) => {
       const g = bank.glyphs.find((item) => item.kind === 'char' && item.text === ch);
-      const sp = g ? tintedSpriteCache.get(`${g.id}|${style.inkColorHex}`) ?? null : null;
+      const sp = g ? tintedSpriteCache.get(g)?.get(style.inkColorHex) ?? null : null;
       return g && sp ? { g, sp } : null;
     });
 
@@ -283,6 +276,7 @@ function renderComposedLine(
     ctx.rotate((word.dynamics.tiltDeg * (options.inTableCell ? 0.55 : 1.0) * Math.PI) / 180);
 
     let cursorPx = 0;
+    let previousEnd: { x:number; y:number } | null = null;
 
     for (let tIdx = 0; tIdx < word.tokens.length; tIdx++) {
       const token: MatchedToken = word.tokens[tIdx];
@@ -294,9 +288,10 @@ function renderComposedLine(
       );
 
       const spriteCanvas = token.glyph
-        ? tintedSpriteCache.get(`${token.glyph.id}|${style.inkColorHex}`) ?? null
+        ? tintedSpriteCache.get(token.glyph)?.get(style.inkColorHex) ?? null
         : null;
 
+      if (!token.glyph || !spriteCanvas) previousEnd = null;
       if (token.glyph && spriteCanvas) {
         // Real / calibrated personal handwriting alpha-sprite with optical bearings!
         const refH = Math.max(8, token.glyph.refXHeightPx);
@@ -312,9 +307,37 @@ function renderComposedLine(
         ctx.save();
         ctx.globalAlpha = charAlpha;
         const extraTilt = ((rng() - 0.5) * 1.5 * Math.PI) / 180;
+        const ends = measureEnds(spriteCanvas, token.glyph);
+        if (ends) {
+          const point = (p:{x:number; y:number}) => ({
+            x: cursorPx + lbPx + p.x * drawW / spriteCanvas.width - extraTilt * p.y * scale,
+            y: charYShift + p.y * scale + extraTilt * p.x * drawW / spriteCanvas.width,
+          });
+          if (previousEnd) penLink(ctx, previousEnd, point(ends.start), targetXHeightPx,
+            style.inkColorHex, charAlpha, style.cursiveJoin);
+          previousEnd = point(ends.end);
+        } else previousEnd = null;
         ctx.translate(cursorPx + lbPx, charYShift);
         ctx.rotate(extraTilt);
-        ctx.drawImage(spriteCanvas, 0, -baselineInImg, drawW, drawH);
+        // Fit tall loops into the available line spacing without changing the letter body.
+        const step = (options.lineStep ?? 5) * pxPerMm;
+        const tail = drawH - baselineInImg;
+        const room = Math.min(1.62 * targetXHeightPx, Math.max(.85 * targetXHeightPx, step - 1.16 * targetXHeightPx));
+        const maxTop = Math.max(1.72 * targetXHeightPx, step * .83);
+        if (tail <= room && baselineInImg <= maxTop) {
+          ctx.drawImage(spriteCanvas, 0, -baselineInImg, drawW, drawH);
+        } else {
+          const base = spriteCanvas.height * token.glyph.baselineRatio;
+          const body = Math.min(base, refH);
+          const top = base - body;
+          const bodyH = body * scale;
+          const topH = Math.min(top * scale, maxTop - bodyH);
+          if (top > 0) ctx.drawImage(spriteCanvas, 0, 0, spriteCanvas.width, top,
+            0, -bodyH - topH, drawW, topH);
+          ctx.drawImage(spriteCanvas, 0, top, spriteCanvas.width, body, 0, -bodyH, drawW, bodyH);
+          if (tail > 0) ctx.drawImage(spriteCanvas, 0, base, spriteCanvas.width, spriteCanvas.height-base,
+            0, 0, drawW, Math.min(room, tail));
+        }
         ctx.restore();
 
         const isLastInWord = tIdx === word.tokens.length - 1;
@@ -557,7 +580,7 @@ function renderHandwrittenTable(
   // 3. Render handwritten text inside every cell
   for (const row of table.rows) {
     for (const cell of row.cells) {
-      const cellMaxRightPx = (cell.xMm + cell.widthMm - 1.0) * pxPerMm;
+
       ctx.save();
       // Soft clip strictly inside column box + small margin so long unbreakable formulas never spill across dividers
       ctx.beginPath();
@@ -573,7 +596,7 @@ function renderHandwrittenTable(
         renderComposedLine(ctx, cellLine, page, bank, pxPerMm, baseFontFamily, rng, {
           inTableCell: true,
           isTableHeader: row.isHeader,
-          maxRightPx: cellMaxRightPx,
+          lineStep: 4.6,
         });
       }
       ctx.restore();
@@ -636,7 +659,7 @@ export async function renderComposedPageToCanvas(
 
   // 3. Render handwritten text lines
   for (const line of page.lines) {
-    renderComposedLine(ctx, line, page, bank, pxPerMm, baseFontFamily, rng);
+    renderComposedLine(ctx, line, page, bank, pxPerMm, baseFontFamily, rng, { lineStep: paper.lineStepMm * style.lineHeightMultiplier });
   }
 
   // 4. Render handwritten tables (borders + cell contents)

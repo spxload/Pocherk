@@ -16,7 +16,7 @@ export function buildGlyphIndex(glyphs: GlyphSample[]): GlyphIndex {
   for (const glyph of glyphs) {
     if (!glyph.text) continue;
     if (glyph.kind === 'word') {
-      const key = glyph.text.toLowerCase();
+      const key = glyph.text;
       const arr = words.get(key) ?? [];
       arr.push(glyph);
       words.set(key, arr);
@@ -76,22 +76,15 @@ export function matchWordToGlyphs(
 ): MatchedToken[] {
   if (!word) return [];
 
-  // 1. Check whole-word exact or lowercase match (only if casing matches or all-lowercase)
-  const isAllLower = word === word.toLowerCase();
-  if (isAllLower) {
-    const wordCandidates = index.words.get(word);
-    if (wordCandidates && wordCandidates.length > 0) {
-      const picked = pickNonRepeating(
-        wordCandidates,
-        'any',
-        lastUsedIdByKey,
-        `word:${word}`,
-        nextRandom
-      );
-      if (picked) {
-        return [{ text: word, glyph: picked, kind: 'word', position: 'any' }];
-      }
-    }
+  // Keep exact case. Treat surrounding punctuation as separate tokens.
+  const whole = index.words.get(word);
+  if (whole?.length) {
+    const glyph = pickNonRepeating(whole, 'any', lastUsedIdByKey, `word:${word}`, nextRandom);
+    return [{ text: word, glyph, kind: 'word', position: 'any' }];
+  }
+  const parts = word.match(/[\p{L}\p{M}]+|[^\p{L}\p{M}]+/gu);
+  if (parts && parts.length > 1) {
+    return parts.flatMap(part => matchWordToGlyphs(part, index, lastUsedIdByKey, nextRandom));
   }
 
   // 2. Greedy left-to-right ligature & allograph matching

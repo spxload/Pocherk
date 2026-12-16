@@ -30,6 +30,8 @@ import {
 import { INK_SHADE_PRESETS } from '../ink-renderer/inkPalette';
 import { renderComposedPageToCanvas } from '../ink-renderer/sheetRenderer';
 
+import { parseBankBackup } from '../handwriting-bank/storage';
+
 const QUICK_SYMBOLS = [
   'Δ',
   'α',
@@ -73,6 +75,7 @@ interface ConspectWorkspaceProps {
   onExportPdf: () => void;
   onSendToDuplex: () => void;
   onOpenClonerTab: () => void;
+  onReplaceBank: (bank: HandwritingBank) => void;
 }
 
 export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
@@ -88,6 +91,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
   onExportPdf,
   onSendToDuplex,
   onOpenClonerTab,
+  onReplaceBank,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -120,12 +124,16 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
     const canvas = canvasRef.current;
     if (!canvas || !currentPage) return;
     let cancelled = false;
-    void renderComposedPageToCanvas(canvas, currentPage, bank, paper, {
+    const buffer = document.createElement('canvas');
+    void renderComposedPageToCanvas(buffer, currentPage, bank, paper, {
       pxPerMm: 5.2,
       forPrint: previewForPrint,
       seed,
     }).then(() => {
       if (cancelled) return;
+      canvas.width = buffer.width;
+      canvas.height = buffer.height;
+      canvas.getContext('2d')?.drawImage(buffer, 0, 0);
     });
     return () => {
       cancelled = true;
@@ -172,6 +180,18 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
     const lowerName = file.name.toLowerCase();
 
     try {
+      if (lowerName.endsWith('.json')) {
+        const next = parseBankBackup(await file.text());
+        if (!next.glyphs.length || next.glyphs.some(g =>
+            !g.alphaPngDataUrl.startsWith('data:image/png;base64,') ||
+            ![g.width,g.height,g.refXHeightPx].every(v => Number.isFinite(v) && v > 0) ||
+            !(g.baselineRatio >= 0 && g.baselineRatio <= 1))) {
+          throw new Error('Проверьте файл банка и размеры образцов PNG.');
+        }
+        onReplaceBank(next);
+        setImportNotice(`Выбран почерк «${next.name}». Теперь можно загрузить Word или ввести текст.`);
+        return;
+      }
       if (lowerName.endsWith('.docx')) {
         const buffer = await file.arrayBuffer();
         const res = await convertDocxToConspect(buffer);
@@ -179,7 +199,8 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
           setImportError('Документ Word оказался пустым или содержит только картинки.');
           return;
         }
-        onChangeText(res.conspectText);
+        onChangeText(res.conspectText.normalize('NFC'));
+        setMobilePane('preview');
         setActivePageIndex(0);
         const parts: string[] = [];
         if (res.stats.headings > 0) parts.push(`заголовков: ${res.stats.headings}`);
@@ -483,13 +504,40 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
               />
             </div>
 
+            <div className="flex items-center gap-3">
+              <label className="relative shrink-0 cursor-pointer rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-800 focus-within:ring-2">
+                Импорт почерка
+                <input type="file" accept=".json,application/json" aria-label="Импорт почерка"
+                  className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
+                  onChange={e => {
+                    const file = e.target.files?.[0];
+                    if (file) void handleImportDocumentFile(file);
+                    e.target.value = '';
+                  }} />
+              </label>
+              <span className="text-xs text-slate-600">Выберите JSON, чтобы сменить активный банк на этом устройстве.</span>
+            </div>
+            {userGlyphCount > 0 && (
+              <div className="text-xs text-slate-600 break-words" aria-live="polite">
+                Целых слов из банка — {composed.stats.wholeWordsUsed}
+                {!!composed.stats.reconstructed.size && <p>Дорисованные формы — {[...composed.stats.reconstructed].join(' ')}</p>}
+                {!!composed.stats.outsideBank.size && <p className="text-amber-800">Вне банка — {[...composed.stats.outsideBank].join(' ')}</p>}
+              </div>
+            )}
+            {paper.pattern === 'grid' && (
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input type="checkbox" checked={paper.lineStepMm >= paper.gridPitchMm * 1.9}
+                  onChange={e => onChangePaper({...paper, lineStepMm: paper.gridPitchMm * (e.target.checked ? 2 : 1)})} />
+                Писать через клетку для длинных петель
+              </label>
+            )}
             {/* Active handwriting bank status */}
             <div className="pt-1 border-t border-slate-200 flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-xs font-semibold text-slate-900 truncate">{bank.name}</p>
                 <p className="text-xs text-slate-500 font-mono-tabular mt-0.5">
                   {userGlyphCount > 0
-                    ? `${userGlyphCount} вырезанных форм · ${composed.stats.ligaturesUsed} связок в тексте`
+                    ? `${userGlyphCount} образцов · ${composed.stats.ligaturesUsed} связок в тексте`
                     : 'Базовый живой курсив · загрузите фото своего почерка'}
                 </p>
               </div>

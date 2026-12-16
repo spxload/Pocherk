@@ -81,3 +81,13 @@ test('computes weighted bank coverage accurately', () => {
   assert.equal(report.wordCount, 1);
   assert.equal(report.coveragePercent, 50);
 });
+
+test('keeps capitals and punctuation around intact words, without changing case', () => {
+  const index = buildGlyphIndex([makeGlyph('title','Вопрос','word'),makeGlyph('low','его','word')]);
+  const match = (w:string) => matchWordToGlyphs(w,index,new Map(),()=>0);
+  assert.deepEqual(match('«Вопрос?»').map(t=>t.text), ['«','Вопрос','?','»']);
+  assert.equal(match('вопрос')[0].glyph,null);
+  assert.equal(match('его,')[0].glyph?.id,'low');
+  assert.equal(match('Его')[0].glyph,null);
+  assert.equal(match('его-его').map(t=>t.text).join(''),'его-его');
+});

@@ -45,7 +45,7 @@ export const PRIORITY_WHOLE_WORDS: readonly string[] = [
 ];
 
 export const CORE_RUSSIAN_LOWERCASE = 'абвгдеёжзийклмнопрстуфхцчшщъыьэюя'.split('');
-export const CORE_RUSSIAN_UPPERCASE = 'АБВГДЕЖЗИКЛМНОПРСТУФХЦЧШЩЭЮЯ'.split('');
+export const CORE_RUSSIAN_UPPERCASE = CORE_RUSSIAN_LOWERCASE.map(ch => ch.toUpperCase());
 export const CORE_DIGITS_AND_PUNCT = '0123456789.,:;!?()-+=/%'.split('');
 
 export function clampStyleDNA(style: HandwritingStyleDNA): HandwritingStyleDNA {

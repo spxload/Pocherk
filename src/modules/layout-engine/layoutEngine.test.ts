@@ -188,3 +188,14 @@ test('getOutputSheetGeometry centers A5 trim box symmetrically on A4 with +3mm b
 });
 
 
+
+test('unspaced long sequences wrap without losing text or crossing margins', () => {
+  const text = 'ABC123'.repeat(36);
+  const bank = createDefaultHandwritingBank();
+  const doc = composeHandwrittenDocument(text,bank,getPaperPreset('a5-grid-printbg'),42);
+  const words = doc.pages.flatMap(page => page.lines.flatMap(line => line.words));
+  assert.equal(words.map(w => w.text).join(''),text);
+  assert.ok(words.length > 1);
+  assert.ok(words.every(w => w.xMm + w.widthMm <= 130));
+  assert.equal(doc.stats.outsideBank.size,6);
+});

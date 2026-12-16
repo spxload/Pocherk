@@ -91,6 +91,8 @@ export interface ComposeResult {
     wholeWordsUsed: number;
     userGlyphTokens: number;
     fallbackTokens: number;
+    reconstructed: Set<string>;
+    outsideBank: Set<string>;
     hyphenatedWords: number;
     tablesCount: number;
   };
@@ -209,10 +211,22 @@ interface RawAtom {
   attachedToPrev?: boolean;
 }
 
+// Long names, URLs and uninterrupted character sequences must not cross a margin.
+function wrapOversizedAtom(queue: RawAtom[], width: number, available: number): boolean {
+  const next = queue[0];
+  const chars = Array.from(next.text);
+  if (width <= available || chars.length < 2) return false;
+  const cut = Math.max(1, Math.min(chars.length - 1, Math.floor(chars.length * available / width * .96)));
+  queue.splice(0, 1,
+    { ...next, text: chars.slice(0, cut).join('') },
+    { ...next, text: chars.slice(cut).join(''), attachedToPrev: false });
+  return true;
+}
+
 function tokenizeSpans(spans: TextSpan[]): RawAtom[] {
   const atoms: RawAtom[] = [];
   for (const span of spans) {
-    const parts = span.text.split(/(\s+)/);
+    const parts = span.text.normalize('NFC').split(/(\s+)/);
     for (const part of parts) {
       if (!part) continue;
       if (/^\s+$/.test(part)) {
@@ -273,6 +287,8 @@ export function composeHandwrittenDocument(
     wholeWordsUsed: 0,
     userGlyphTokens: 0,
     fallbackTokens: 0,
+    reconstructed: new Set<string>(),
+    outsideBank: new Set<string>(),
     hyphenatedWords: 0,
     tablesCount: 0,
   };
@@ -371,7 +387,8 @@ export function composeHandwrittenDocument(
         );
         const remMm = startX + availW - cursorX;
 
-        if (wordW > remMm && placedWords.length > 0 && !next.attachedToPrev) {
+        if (!placedWords.length && wordW > remMm && wrapOversizedAtom(queue, wordW, remMm)) continue;
+        if (wordW > remMm && placedWords.length > 0) {
           if (remMm >= 11 && next.style === 'normal') {
             const split = splitRussianWordForWidth(
               next.text,
@@ -409,10 +426,12 @@ export function composeHandwrittenDocument(
         for (const t of matchedTokens) {
           if (t.glyph) {
             stats.userGlyphTokens++;
+            if (t.glyph.id?.startsWith('draw-')) stats.reconstructed.add(t.text);
             if (t.kind === 'word') stats.wholeWordsUsed++;
             else if (t.kind === 'ligature') stats.ligaturesUsed++;
           } else {
             stats.fallbackTokens++;
+            stats.outsideBank.add(t.text);
           }
         }
 
@@ -678,7 +697,9 @@ export function composeHandwrittenDocument(
         );
 
         const remainingMm = lineStartMm + availableWidthMm - cursorX;
-        if (wordWidthMm > remainingMm && placedWords.length > 0 && !next.attachedToPrev) {
+        if (!placedWords.length && wordWidthMm > remainingMm &&
+            wrapOversizedAtom(queue, wordWidthMm, remainingMm)) continue;
+        if (wordWidthMm > remainingMm && placedWords.length > 0) {
           // Try Russian syllabic hyphenation if enough space (> 14 mm)
           if (remainingMm >= 14 && next.style === 'normal') {
             const split = splitRussianWordForWidth(
@@ -755,10 +776,12 @@ export function composeHandwrittenDocument(
         for (const t of matchedTokens) {
           if (t.glyph) {
             stats.userGlyphTokens++;
+            if (t.glyph.id?.startsWith('draw-')) stats.reconstructed.add(t.text);
             if (t.kind === 'word') stats.wholeWordsUsed++;
             else if (t.kind === 'ligature') stats.ligaturesUsed++;
           } else {
             stats.fallbackTokens++;
+            stats.outsideBank.add(t.text);
           }
         }
 
