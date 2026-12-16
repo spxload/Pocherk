@@ -1,0 +1,654 @@
+import type { GlyphSample, HandwritingBank, MatchedToken } from '../handwriting-bank/types';
+import type { ComposedLine, ComposedPage, ComposedTable } from '../layout-engine/pageComposer';
+import { getOutputSheetGeometry, type PaperCalibration } from '../layout-engine/paperPresets';
+import { createSeededRandom } from '../layout-engine/handPhysics';
+import { hexToRgb, rgbaString } from './inkPalette';
+import { drawA5CropMarksOnA4Carrier, drawNotebookPaper } from './paperRenderer';
+import {
+  drawHandwrittenSymbolStroke,
+  hasHandwrittenSymbolStroke,
+} from './symbolStrokeRenderer';
+
+// Cache tinted glyph offscreen canvases keyed by `${glyph.id}|${inkHex}`
+const tintedSpriteCache = new Map<string, HTMLCanvasElement>();
+const imagePromiseCache = new Map<string, Promise<HTMLImageElement>>();
+
+function loadImage(dataUrl: string): Promise<HTMLImageElement> {
+  const existing = imagePromiseCache.get(dataUrl);
+  if (existing) return existing;
+  const p = new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = (e) => reject(e);
+    img.src = dataUrl;
+  });
+  imagePromiseCache.set(dataUrl, p);
+  return p;
+}
+
+async function getTintedGlyphCanvas(
+  glyph: GlyphSample,
+  inkHex: string
+): Promise<HTMLCanvasElement | null> {
+  const cacheKey = `${glyph.id}|${inkHex}`;
+  const cached = tintedSpriteCache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const img = await loadImage(glyph.alphaPngDataUrl);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, img.naturalWidth || glyph.width);
+    canvas.height = Math.max(1, img.naturalHeight || glyph.height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const data = imgData.data;
+    const { r, g, b } = hexToRgb(inkHex);
+
+    // Recolor RGB to the calibrated inkjet pen color while preserving exact pen-pressure alpha!
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3];
+      if (a > 0) {
+        // Subtle darker pooling where pressure alpha is highest (realistic ballpoint physics)
+        const pressureBoost = a > 205 ? 0.88 : 1.0;
+        data[i] = Math.round(r * pressureBoost);
+        data[i + 1] = Math.round(g * pressureBoost);
+        data[i + 2] = Math.round(b * pressureBoost);
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+
+    if (tintedSpriteCache.size > 1500) {
+      tintedSpriteCache.clear();
+    }
+    tintedSpriteCache.set(cacheKey, canvas);
+    return canvas;
+  } catch {
+    return null;
+  }
+}
+
+export async function preloadBankSprites(
+  bank: HandwritingBank,
+  inkHex: string
+): Promise<void> {
+  const tasks = bank.glyphs.map((g) => getTintedGlyphCanvas(g, inkHex));
+  await Promise.allSettled(tasks);
+}
+
+/** Draws an organic, slightly imperfect hand-drawn pen line (for underlines, crossouts, and hand-ruled tables) */
+function drawHandLine(
+  ctx: CanvasRenderingContext2D,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  thicknessPx: number,
+  color: string,
+  rng: () => number,
+  wobblePx = 1.4
+): void {
+  const dist = Math.hypot(x2 - x1, y2 - y1);
+  const segments = Math.max(3, Math.round(dist / 26));
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = thicknessPx;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(x1 + (rng() - 0.5) * wobblePx * 0.5, y1 + (rng() - 0.5) * wobblePx);
+  for (let i = 1; i <= segments; i++) {
+    const t = i / segments;
+    const isHorizontal = Math.abs(x2 - x1) >= Math.abs(y2 - y1);
+    const jx = isHorizontal ? 0 : (rng() - 0.5) * wobblePx * 1.15;
+    const jy = isHorizontal ? (rng() - 0.5) * wobblePx * 1.15 : 0;
+    const px = x1 + (x2 - x1) * t + jx;
+    const py = y1 + (y2 - y1) * t + jy;
+    ctx.lineTo(px, py);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+export interface RenderSheetOptions {
+  pxPerMm: number;
+  forPrint: boolean;
+  seed?: number;
+}
+
+function renderComposedLine(
+  ctx: CanvasRenderingContext2D,
+  line: ComposedLine,
+  page: ComposedPage,
+  bank: HandwritingBank,
+  pxPerMm: number,
+  baseFontFamily: string,
+  rng: () => number,
+  options: { inTableCell?: boolean; isTableHeader?: boolean; maxRightPx?: number } = {}
+): void {
+  if (line.blockKind === 'blank') return;
+
+  const style = bank.style;
+  const lineBaselineYPx = line.baselineYMm * pxPerMm;
+  const lineSlopeRad = (line.dynamics.lineSlopeDeg * Math.PI) / 180;
+  const slantShear = -Math.tan((line.dynamics.effectiveSlantDeg * Math.PI) / 180);
+  const cellScaleMult = options.inTableCell ? (options.isTableHeader ? 0.92 : 0.88) : 1.0;
+
+  // Optional margin date/note (e.g. "16.12") rendered neatly in outer margin
+  if (line.marginNote && !options.inTableCell) {
+    const marginXMm =
+      page.redMarginXMm !== null
+        ? page.side === 'front'
+          ? page.redMarginXMm + 2.5
+          : Math.max(3, page.redMarginXMm - 16)
+        : Math.max(2, page.leftMarginMm - 11);
+    ctx.save();
+    ctx.translate(marginXMm * pxPerMm, lineBaselineYPx - 0.3 * pxPerMm);
+    ctx.rotate(((rng() - 0.5) * 3 * Math.PI) / 180);
+    ctx.transform(1, 0, slantShear * 0.5, 1, 0, 0);
+    const noteFontPx = Math.max(10, style.xHeightMm * 1.45 * pxPerMm);
+    ctx.font = `500 ${noteFontPx.toFixed(1)}px ${baseFontFamily}`;
+    ctx.fillStyle = rgbaString(style.inkColorHex, style.inkDensity * 0.85);
+    ctx.fillText(line.marginNote, 0, 0);
+    ctx.restore();
+  }
+
+  // Bullet / numbered marker to the left of text start (uses personal glyph sprites for 1., 2., - or vector strokes for →, •, ☐, ☑!)
+  if (line.marker && !options.inTableCell) {
+    const markerX = (line.leftXMm - 5.4) * pxPerMm;
+    const markerY = lineBaselineYPx + (rng() - 0.5) * 0.4 * pxPerMm;
+    const markerChars = Array.from(line.marker);
+    const markerSprites = markerChars.map((ch) => {
+      const g = bank.glyphs.find((item) => item.kind === 'char' && item.text === ch);
+      const sp = g ? tintedSpriteCache.get(`${g.id}|${style.inkColorHex}`) ?? null : null;
+      return g && sp ? { g, sp } : null;
+    });
+
+    if (markerSprites.length > 0 && markerSprites.every((item) => item !== null)) {
+      const targetXHeightPx = style.xHeightMm * pxPerMm;
+      let mx = markerX;
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, style.inkDensity * 0.94);
+      for (const item of markerSprites) {
+        if (!item) continue;
+        const { g, sp } = item;
+        const scale = targetXHeightPx / Math.max(8, g.refXHeightPx);
+        const dw = sp.width * scale * line.dynamics.effectiveWidthScale;
+        const dh = sp.height * scale;
+        const lbPx = (g.leftBearing ?? 0) * targetXHeightPx * line.dynamics.effectiveWidthScale;
+        const rbPx = (g.rightBearing ?? 0) * targetXHeightPx * line.dynamics.effectiveWidthScale;
+        ctx.drawImage(sp, mx + lbPx, markerY - dh * g.baselineRatio, dw, dh);
+        mx += Math.max(targetXHeightPx * 0.22, dw + lbPx + rbPx);
+      }
+      ctx.restore();
+    } else if (hasHandwrittenSymbolStroke(line.marker)) {
+      drawHandwrittenSymbolStroke(ctx, line.marker, markerX, markerY, style.xHeightMm * pxPerMm, {
+        inkHex: style.inkColorHex,
+        alpha: style.inkDensity * 0.92,
+        strokeWeight: style.strokeWeight,
+        widthScale: line.dynamics.effectiveWidthScale,
+        slantShear,
+        rng,
+      });
+    } else {
+      ctx.save();
+      ctx.translate(markerX, markerY);
+      const mFontPx = Math.max(10, style.xHeightMm * 1.65 * pxPerMm);
+      ctx.font = `500 ${mFontPx.toFixed(1)}px ${baseFontFamily}`;
+      ctx.fillStyle = rgbaString(style.inkColorHex, style.inkDensity * 0.92);
+      ctx.fillText(line.marker, 0, 0);
+      ctx.restore();
+    }
+  }
+
+  let headingStartPx: number | null = null;
+  let headingEndPx = 0;
+  let prevWordEndPx = -1;
+  const minWordGapPx = Math.max(
+    1.8,
+    style.xHeightMm *
+      cellScaleMult *
+      Math.max(0.55, style.wordSpacing * (options.inTableCell ? 0.58 : 0.72)) *
+      pxPerMm
+  );
+
+  for (const word of line.words) {
+    const sizeFactor =
+      !options.inTableCell && line.blockKind === 'heading1'
+        ? 1.18
+        : !options.inTableCell && line.blockKind === 'heading2'
+          ? 1.08
+          : word.style === 'sup' || word.style === 'sub'
+            ? 0.68
+            : 1.0;
+
+    const supSubShiftPx =
+      word.style === 'sup'
+        ? -style.xHeightMm * cellScaleMult * 0.56 * pxPerMm
+        : word.style === 'sub'
+          ? style.xHeightMm * cellScaleMult * 0.34 * pxPerMm
+          : 0;
+
+    const plannedXPx = word.xMm * pxPerMm;
+    const wordXPx =
+      prevWordEndPx < 0
+        ? plannedXPx
+        : word.attachedToPrev
+          ? prevWordEndPx + 0.15 * pxPerMm
+          : Math.max(plannedXPx, prevWordEndPx + minWordGapPx);
+
+    const slopeDeltaPx = (wordXPx - line.leftXMm * pxPerMm) * Math.sin(lineSlopeRad);
+    const wordBaselinePx =
+      lineBaselineYPx +
+      slopeDeltaPx +
+      word.dynamics.baselineOffsetMm * (options.inTableCell ? 0.55 : 1.0) * pxPerMm +
+      supSubShiftPx;
+
+    if (headingStartPx === null) headingStartPx = wordXPx;
+
+    const targetXHeightPx =
+      style.xHeightMm * cellScaleMult * sizeFactor * word.dynamics.scaleJitter * pxPerMm;
+
+    // Highlighter strip (drawn underneath ink)
+    if (word.style === 'highlight') {
+      const fontPxPreview = targetXHeightPx * 1.62;
+      const weightPreview =
+        line.blockKind === 'heading1' || options.isTableHeader || style.strokeWeight > 1.18
+          ? 600
+          : 400;
+      ctx.save();
+      ctx.font = `${weightPreview} ${fontPxPreview.toFixed(1)}px ${baseFontFamily}`;
+      const measuredHighlightWidthPx = Math.max(
+        word.widthMm * pxPerMm,
+        ctx.measureText(word.text).width * line.dynamics.effectiveWidthScale
+      );
+      ctx.restore();
+
+      const hlWidthPx = measuredHighlightWidthPx + 1.5 * pxPerMm;
+      const hlHeightPx = style.xHeightMm * cellScaleMult * 1.38 * pxPerMm;
+      ctx.save();
+      ctx.translate(wordXPx - 0.45 * pxPerMm, wordBaselinePx - hlHeightPx * 0.72);
+      ctx.rotate(((rng() - 0.5) * 1.1 * Math.PI) / 180);
+      ctx.fillStyle = 'rgba(253, 224, 71, 0.38)';
+      ctx.beginPath();
+      ctx.roundRect(0, 0, hlWidthPx, hlHeightPx, hlHeightPx * 0.25);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.translate(wordXPx, wordBaselinePx);
+    ctx.rotate((word.dynamics.tiltDeg * (options.inTableCell ? 0.55 : 1.0) * Math.PI) / 180);
+
+    let cursorPx = 0;
+
+    for (let tIdx = 0; tIdx < word.tokens.length; tIdx++) {
+      const token: MatchedToken = word.tokens[tIdx];
+      const charScaleJitter = 0.97 + rng() * 0.06;
+      const charYShift = (rng() - 0.5) * 0.2 * pxPerMm;
+      const charAlpha = Math.max(
+        0.52,
+        Math.min(1, word.dynamics.inkOpacity * (0.93 + rng() * 0.12))
+      );
+
+      const spriteCanvas = token.glyph
+        ? tintedSpriteCache.get(`${token.glyph.id}|${style.inkColorHex}`) ?? null
+        : null;
+
+      if (token.glyph && spriteCanvas) {
+        // Real / calibrated personal handwriting alpha-sprite with optical bearings!
+        const refH = Math.max(8, token.glyph.refXHeightPx);
+        const scale = (targetXHeightPx / refH) * charScaleJitter;
+        const drawW = spriteCanvas.width * scale * line.dynamics.effectiveWidthScale;
+        const drawH = spriteCanvas.height * scale;
+        const baselineInImg = drawH * token.glyph.baselineRatio;
+        const lbPx =
+          (token.glyph.leftBearing ?? 0) * targetXHeightPx * charScaleJitter * line.dynamics.effectiveWidthScale;
+        const rbPx =
+          (token.glyph.rightBearing ?? 0) * targetXHeightPx * charScaleJitter * line.dynamics.effectiveWidthScale;
+
+        ctx.save();
+        ctx.globalAlpha = charAlpha;
+        const extraTilt = ((rng() - 0.5) * 1.5 * Math.PI) / 180;
+        ctx.translate(cursorPx + lbPx, charYShift);
+        ctx.rotate(extraTilt);
+        ctx.drawImage(spriteCanvas, 0, -baselineInImg, drawW, drawH);
+        ctx.restore();
+
+        const isLastInWord = tIdx === word.tokens.length - 1;
+        const intraWordKernPx = isLastInWord ? 0 : style.letterSpacing * targetXHeightPx * 0.55;
+        const naturalAdvPx = drawW + lbPx + rbPx;
+        cursorPx += Math.max(targetXHeightPx * 0.22, naturalAdvPx + intraWordKernPx);
+      } else if (hasHandwrittenSymbolStroke(token.text)) {
+        // Procedural handwritten pen-stroke symbol (Greek, math, physics, arrows, №, §, °, etc.)
+        const advPx = drawHandwrittenSymbolStroke(
+          ctx,
+          token.text,
+          cursorPx,
+          charYShift,
+          targetXHeightPx * charScaleJitter,
+          {
+            inkHex: style.inkColorHex,
+            alpha: charAlpha,
+            strokeWeight: style.strokeWeight * (options.isTableHeader ? 1.15 : 1.0),
+            widthScale: line.dynamics.effectiveWidthScale,
+            slantShear,
+            rng,
+          }
+        );
+        cursorPx += advPx + style.letterSpacing * targetXHeightPx * 0.25;
+      } else {
+        // Live procedural cursive fallback with organic per-character variation & ink grain
+        const fontPx = targetXHeightPx * 1.62 * charScaleJitter;
+        const weight =
+          line.blockKind === 'heading1' ||
+          options.isTableHeader ||
+          style.strokeWeight > 1.18
+            ? 600
+            : 400;
+        ctx.save();
+        ctx.font = `${weight} ${fontPx.toFixed(1)}px ${baseFontFamily}`;
+        const measuredW =
+          ctx.measureText(token.text).width * line.dynamics.effectiveWidthScale;
+
+        ctx.translate(cursorPx, charYShift);
+        const charRot = ((rng() - 0.5) * 2.0 * Math.PI) / 180;
+        ctx.rotate(charRot);
+        ctx.transform(line.dynamics.effectiveWidthScale, 0, slantShear * 0.38, 1, 0, 0);
+
+        // Main ink fill
+        ctx.fillStyle = rgbaString(style.inkColorHex, charAlpha);
+        ctx.fillText(token.text, 0, 0);
+
+        // Ballpoint micro-double-stroke for genuine pen-pressure depth
+        if (style.strokeWeight >= 0.85 || options.isTableHeader) {
+          ctx.strokeStyle = rgbaString(
+            style.inkColorHex,
+            charAlpha * (options.isTableHeader ? 0.48 : 0.32)
+          );
+          ctx.lineWidth = Math.max(0.24, 0.1 * style.strokeWeight * pxPerMm);
+          ctx.strokeText(token.text, 0.04 * pxPerMm, 0.03 * pxPerMm);
+        }
+
+        // Subtle cursive connector tick between consecutive Russian lowercase letters
+        if (
+          style.cursiveJoin > 0.35 &&
+          tIdx < word.tokens.length - 1 &&
+          /[а-яё]/.test(token.text) &&
+          /[а-яё]/.test(word.tokens[tIdx + 1].text) &&
+          rng() < style.cursiveJoin * 0.65
+        ) {
+          ctx.strokeStyle = rgbaString(style.inkColorHex, charAlpha * 0.5);
+          ctx.lineWidth = Math.max(0.32, 0.13 * pxPerMm);
+          ctx.beginPath();
+          ctx.moveTo(measuredW * 0.84, -targetXHeightPx * 0.16);
+          ctx.quadraticCurveTo(
+            measuredW * 0.96,
+            -targetXHeightPx * 0.04,
+            measuredW * 1.06,
+            -targetXHeightPx * 0.28
+          );
+          ctx.stroke();
+        }
+
+        ctx.restore();
+        cursorPx += measuredW + style.letterSpacing * targetXHeightPx * 0.4;
+      }
+    }
+
+    ctx.restore();
+
+    const actualEndPx = wordXPx + Math.max(cursorPx, 2);
+    prevWordEndPx = actualEndPx;
+    headingEndPx = Math.max(headingEndPx, actualEndPx);
+
+    // Hand-drawn underline for __underlined__ words
+    if (word.style === 'underline') {
+      drawHandLine(
+        ctx,
+        wordXPx,
+        wordBaselinePx + 0.95 * pxPerMm,
+        actualEndPx,
+        wordBaselinePx + 1.05 * pxPerMm,
+        Math.max(0.7, 0.24 * pxPerMm),
+        rgbaString(style.inkColorHex, word.dynamics.inkOpacity * 0.85),
+        rng,
+        0.35 * pxPerMm
+      );
+    }
+
+    // Natural human cross-out for ~~strikethrough~~ or synthetic slip-of-pen
+    if (word.style === 'strike') {
+      const midY = wordBaselinePx - targetXHeightPx * 0.48;
+      drawHandLine(
+        ctx,
+        wordXPx - 0.4 * pxPerMm,
+        midY + 0.3 * pxPerMm,
+        actualEndPx + 0.5 * pxPerMm,
+        midY - 0.35 * pxPerMm,
+        Math.max(0.85, 0.28 * pxPerMm),
+        rgbaString(style.inkColorHex, word.dynamics.inkOpacity * 0.92),
+        rng,
+        0.42 * pxPerMm
+      );
+      if (word.isSyntheticStrike) {
+        drawHandLine(
+          ctx,
+          wordXPx,
+          midY - 0.3 * pxPerMm,
+          actualEndPx,
+          midY + 0.25 * pxPerMm,
+          Math.max(0.65, 0.2 * pxPerMm),
+          rgbaString(style.inkColorHex, word.dynamics.inkOpacity * 0.78),
+          rng,
+          0.38 * pxPerMm
+        );
+      }
+    }
+  }
+
+  // Subtle hand-drawn underline under H1 headings
+  if (
+    !options.inTableCell &&
+    line.blockKind === 'heading1' &&
+    headingStartPx !== null &&
+    headingEndPx > headingStartPx
+  ) {
+    drawHandLine(
+      ctx,
+      headingStartPx - 0.5 * pxPerMm,
+      lineBaselineYPx + 1.35 * pxPerMm,
+      headingEndPx + 1.0 * pxPerMm,
+      lineBaselineYPx + 1.45 * pxPerMm,
+      Math.max(0.85, 0.28 * pxPerMm),
+      rgbaString(style.inkColorHex, style.inkDensity * 0.85),
+      rng,
+      0.4 * pxPerMm
+    );
+  }
+}
+
+/** Draws a full hand-ruled notebook table (slightly imperfect ballpoint pen lines + overshoot + handwritten cells) */
+function renderHandwrittenTable(
+  ctx: CanvasRenderingContext2D,
+  table: ComposedTable,
+  page: ComposedPage,
+  bank: HandwritingBank,
+  pxPerMm: number,
+  baseFontFamily: string,
+  rng: () => number
+): void {
+  const style = bank.style;
+  const leftPx = table.leftXMm * pxPerMm;
+  const rightPx = (table.leftXMm + table.widthMm) * pxPerMm;
+  const topPx = table.topYMm * pxPerMm;
+  const bottomPx = (table.topYMm + table.heightMm) * pxPerMm;
+  const borderWidthPx = Math.max(0.95, 0.28 * style.strokeWeight * pxPerMm);
+  const borderColor = rgbaString(style.inkColorHex, style.inkDensity * 0.84);
+  const headerBorderColor = rgbaString(style.inkColorHex, Math.min(1, style.inkDensity * 0.96));
+  const overshoot = () => (0.25 + rng() * 0.55) * pxPerMm;
+
+  // 1. Horizontal borders (top, each row boundary, bottom)
+  drawHandLine(
+    ctx,
+    leftPx - overshoot(),
+    topPx,
+    rightPx + overshoot(),
+    topPx + (rng() - 0.5) * 0.35 * pxPerMm,
+    borderWidthPx * 1.08,
+    headerBorderColor,
+    rng,
+    0.32 * pxPerMm
+  );
+
+  for (const row of table.rows) {
+    const rowBottomPx = (row.topYMm + row.heightMm) * pxPerMm;
+    drawHandLine(
+      ctx,
+      leftPx - overshoot() * 0.6,
+      rowBottomPx,
+      rightPx + overshoot() * 0.6,
+      rowBottomPx + (rng() - 0.5) * 0.35 * pxPerMm,
+      row.isHeader ? borderWidthPx * 1.25 : borderWidthPx * 0.9,
+      row.isHeader ? headerBorderColor : borderColor,
+      rng,
+      0.3 * pxPerMm
+    );
+
+    // Subtle second pen stroke under table header (classic student double-line)
+    if (row.isHeader) {
+      drawHandLine(
+        ctx,
+        leftPx + 0.2 * pxPerMm,
+        rowBottomPx + 0.55 * pxPerMm,
+        rightPx - 0.2 * pxPerMm,
+        rowBottomPx + 0.55 * pxPerMm + (rng() - 0.5) * 0.25 * pxPerMm,
+        borderWidthPx * 0.72,
+        borderColor,
+        rng,
+        0.24 * pxPerMm
+      );
+    }
+  }
+
+  // 2. Vertical column borders (outer left, internal dividers, outer right)
+  let colXMm = table.leftXMm;
+  for (let c = 0; c <= table.colWidthsMm.length; c++) {
+    const xPx = colXMm * pxPerMm;
+    const isOuter = c === 0 || c === table.colWidthsMm.length;
+    drawHandLine(
+      ctx,
+      xPx,
+      topPx - overshoot() * 0.7,
+      xPx + (rng() - 0.5) * 0.4 * pxPerMm,
+      bottomPx + overshoot() * 0.7,
+      isOuter ? borderWidthPx * 1.05 : borderWidthPx * 0.88,
+      isOuter ? headerBorderColor : borderColor,
+      rng,
+      0.34 * pxPerMm
+    );
+    if (c < table.colWidthsMm.length) {
+      colXMm += table.colWidthsMm[c];
+    }
+  }
+
+  // 3. Render handwritten text inside every cell
+  for (const row of table.rows) {
+    for (const cell of row.cells) {
+      const cellMaxRightPx = (cell.xMm + cell.widthMm - 1.0) * pxPerMm;
+      ctx.save();
+      // Soft clip strictly inside column box + small margin so long unbreakable formulas never spill across dividers
+      ctx.beginPath();
+      ctx.rect(
+        cell.xMm * pxPerMm + 0.4 * pxPerMm,
+        row.topYMm * pxPerMm - 0.4 * pxPerMm,
+        cell.widthMm * pxPerMm - 0.8 * pxPerMm,
+        row.heightMm * pxPerMm + 0.8 * pxPerMm
+      );
+      ctx.clip();
+
+      for (const cellLine of cell.lines) {
+        renderComposedLine(ctx, cellLine, page, bank, pxPerMm, baseFontFamily, rng, {
+          inTableCell: true,
+          isTableHeader: row.isHeader,
+          maxRightPx: cellMaxRightPx,
+        });
+      }
+      ctx.restore();
+    }
+  }
+}
+
+export async function renderComposedPageToCanvas(
+  canvas: HTMLCanvasElement,
+  page: ComposedPage,
+  bank: HandwritingBank,
+  paper: PaperCalibration,
+  options: RenderSheetOptions
+): Promise<void> {
+  const { pxPerMm, forPrint, seed = 2026 } = options;
+  const outGeo = getOutputSheetGeometry(paper);
+  const widthPx = Math.round(outGeo.sheetWidthMm * pxPerMm);
+  const heightPx = Math.round(outGeo.sheetHeightMm * pxPerMm);
+
+  if (canvas.width !== widthPx || canvas.height !== heightPx) {
+    canvas.width = widthPx;
+    canvas.height = heightPx;
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    await Promise.race([
+      document.fonts.ready,
+      new Promise<void>((r) => setTimeout(r, 350)),
+    ]);
+  }
+
+  const style = bank.style;
+  await preloadBankSprites(bank, style.inkColorHex);
+
+  // Fill carrier sheet background (pure white for print; clean A4 studio white on screen)
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, widthPx, heightPx);
+
+  ctx.save();
+  if (outGeo.hasBleedCarrier) {
+    ctx.translate(outGeo.trimXMm * pxPerMm, outGeo.trimYMm * pxPerMm);
+  }
+
+  // 1. Paper surface (+3mm bleed extends grid & red margin cleanly outside A5 trim edges when on A4 carrier!)
+  drawNotebookPaper(ctx, page.pageNumber, paper, {
+    forPrint,
+    pxPerMm,
+    bleedMm: outGeo.bleedMm,
+  });
+
+  // 2. Apply printer physical alignment calibration shift (mm)
+  ctx.save();
+  ctx.translate(page.offsetXMm * pxPerMm, page.offsetYMm * pxPerMm);
+
+  const rng = createSeededRandom(seed + page.pageNumber * 7919);
+  const baseFontFamily = `'${style.fallbackFontFamily}', 'Caveat', 'Marck Script', cursive`;
+
+  // 3. Render handwritten text lines
+  for (const line of page.lines) {
+    renderComposedLine(ctx, line, page, bank, pxPerMm, baseFontFamily, rng);
+  }
+
+  // 4. Render handwritten tables (borders + cell contents)
+  for (const table of page.tables ?? []) {
+    renderHandwrittenTable(ctx, table, page, bank, pxPerMm, baseFontFamily, rng);
+  }
+
+  ctx.restore();
+  ctx.restore();
+
+  // 5. Outer hairline crop marks & trim guide when printing A5 on an A4 carrier sheet
+  if (outGeo.hasBleedCarrier) {
+    drawA5CropMarksOnA4Carrier(ctx, outGeo, page.pageNumber, paper, pxPerMm, forPrint);
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "Remix ДуплексПечать — Ручная двухсторонняя печать для iPhone",
+  "description": "Интуитивное приложение для ручной двухсторонней печати документов Word и PDF на iPhone с точным сохранением форматирования и предварительным просмотром листов.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "ДуплексПечать — Ручная двухсторонняя печать для iPhone",
+  "short_name": "Дуплекс",
+  "description": "Ручная двухсторонняя печать документов Word и PDF на iPhone с точным сохранением форматирования 1:1 и экспортом в PDF.",
+  "theme_color": "#ffffff",
+  "background_color": "#f3f5f8",
+  "display": "standalone",
+  "start_url": "/",
+  "scope": "/",
+  "lang": "ru",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

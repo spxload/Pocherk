@@ -1,0 +1,166 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: 'Manrope', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    max-width: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+    touch-action: manipulation;
+    -webkit-text-size-adjust: 100%;
+    font-family: var(--font-sans);
+    background-color: #f3f5f8;
+    color: #0f172a;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Safe area support for iPhone notch and home indicator */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Strictly lock horizontal touch panning and bounce inside vertical scroll areas */
+.lock-pan-y {
+  touch-action: pan-y;
+  overscroll-behavior-x: none;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.allow-pan-xy {
+  touch-action: pan-x pan-y pinch-zoom;
+}
+
+/* Word document 1:1 fidelity rules */
+.docx-locked-page {
+  background: #ffffff;
+  color: #000000;
+  font-family: 'Calibri', 'Carlito', 'Segoe UI', sans-serif;
+  box-sizing: border-box;
+  overflow: hidden;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.docx-locked-page * {
+  box-sizing: border-box;
+}
+
+.docx-locked-page table {
+  border-collapse: collapse;
+}
+
+.docx-locked-page .docx-tab-stop {
+  display: inline-block;
+  white-space: normal;
+  vertical-align: baseline;
+  box-sizing: border-box;
+}
+
+.docx-locked-page img {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Print stage is positioned off-screen to the left so it never widens iPhone viewport,
+   while keeping visibility: visible and full pixel dimensions so PDF export (domToPng) captures all child text & tables */
+#print-stage {
+  position: fixed;
+  left: -20000px;
+  top: 0;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  visibility: visible;
+  opacity: 1;
+  pointer-events: none;
+  z-index: -50;
+}
+
+@media print {
+  @page {
+    margin: 0 !important;
+
+    @top-left-corner { content: none !important; display: none !important; }
+    @top-left { content: none !important; display: none !important; }
+    @top-center { content: none !important; display: none !important; }
+    @top-right { content: none !important; display: none !important; }
+    @top-right-corner { content: none !important; display: none !important; }
+    @bottom-left-corner { content: none !important; display: none !important; }
+    @bottom-left { content: none !important; display: none !important; }
+    @bottom-center { content: none !important; display: none !important; }
+    @bottom-right { content: none !important; display: none !important; }
+    @bottom-right-corner { content: none !important; display: none !important; }
+    @left-top { content: none !important; display: none !important; }
+    @left-middle { content: none !important; display: none !important; }
+    @left-bottom { content: none !important; display: none !important; }
+    @right-top { content: none !important; display: none !important; }
+    @right-middle { content: none !important; display: none !important; }
+    @right-bottom { content: none !important; display: none !important; }
+  }
+
+  html,
+  body,
+  #root {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    width: auto !important;
+    max-width: none !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  #app-ui {
+    display: none !important;
+  }
+
+  #print-stage {
+    display: block !important;
+    position: static !important;
+    width: auto !important;
+    height: auto !important;
+    overflow: visible !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+    z-index: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .print-sheet {
+    position: relative;
+    overflow: hidden;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    page-break-after: always;
+    break-after: page;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .print-sheet:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+}
