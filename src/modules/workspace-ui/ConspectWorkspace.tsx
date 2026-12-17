@@ -1,3 +1,5 @@
+import { VariantPanel } from './VariantPanel';
+import type { Choices } from '../handwriting-bank/variants';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
@@ -66,6 +68,9 @@ interface ConspectWorkspaceProps {
   text: string;
   onChangeText: (next: string) => void;
   bank: HandwritingBank;
+  originalBank: HandwritingBank;
+  choices: Choices;
+  onChoice: (value: Choices) => void;
   onUpdateStyle: (patch: Partial<HandwritingStyleDNA>) => void;
   paper: PaperCalibration;
   onChangePaper: (next: PaperCalibration) => void;
@@ -81,7 +86,7 @@ interface ConspectWorkspaceProps {
 export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
   text,
   onChangeText,
-  bank,
+  bank, originalBank, choices, onChoice,
   onUpdateStyle,
   paper,
   onChangePaper,
@@ -531,6 +536,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                 Писать через клетку для длинных петель
               </label>
             )}
+            <VariantPanel bank={originalBank} choices={choices} change={onChoice} />
             {/* Active handwriting bank status */}
             <div className="pt-1 border-t border-slate-200 flex items-center justify-between gap-3">
               <div className="min-w-0">

@@ -9,6 +9,7 @@ import {
   hasHandwrittenSymbolStroke,
 } from './symbolStrokeRenderer';
 
+import { fitLoops } from './loopFit';
 import { measureEnds, penLink } from './penLinks';
 
 // Bank imports may reuse IDs. Let unused samples and their canvases be collected.
@@ -297,8 +298,6 @@ function renderComposedLine(
         const refH = Math.max(8, token.glyph.refXHeightPx);
         const scale = (targetXHeightPx / refH) * charScaleJitter;
         const drawW = spriteCanvas.width * scale * line.dynamics.effectiveWidthScale;
-        const drawH = spriteCanvas.height * scale;
-        const baselineInImg = drawH * token.glyph.baselineRatio;
         const lbPx =
           (token.glyph.leftBearing ?? 0) * targetXHeightPx * charScaleJitter * line.dynamics.effectiveWidthScale;
         const rbPx =
@@ -313,7 +312,7 @@ function renderComposedLine(
             x: cursorPx + lbPx + p.x * drawW / spriteCanvas.width - extraTilt * p.y * scale,
             y: charYShift + p.y * scale + extraTilt * p.x * drawW / spriteCanvas.width,
           });
-          if (previousEnd) penLink(ctx, previousEnd, point(ends.start), targetXHeightPx,
+          if (previousEnd && /^\p{Ll}/u.test(token.text)) penLink(ctx, previousEnd, point(ends.start), targetXHeightPx,
             style.inkColorHex, charAlpha, style.cursiveJoin);
           previousEnd = point(ends.end);
         } else previousEnd = null;
@@ -321,23 +320,11 @@ function renderComposedLine(
         ctx.rotate(extraTilt);
         // Fit tall loops into the available line spacing without changing the letter body.
         const step = (options.lineStep ?? 5) * pxPerMm;
-        const tail = drawH - baselineInImg;
         const room = Math.min(1.62 * targetXHeightPx, Math.max(.85 * targetXHeightPx, step - 1.16 * targetXHeightPx));
         const maxTop = Math.max(1.72 * targetXHeightPx, step * .83);
-        if (tail <= room && baselineInImg <= maxTop) {
-          ctx.drawImage(spriteCanvas, 0, -baselineInImg, drawW, drawH);
-        } else {
-          const base = spriteCanvas.height * token.glyph.baselineRatio;
-          const body = Math.min(base, refH);
-          const top = base - body;
-          const bodyH = body * scale;
-          const topH = Math.min(top * scale, maxTop - bodyH);
-          if (top > 0) ctx.drawImage(spriteCanvas, 0, 0, spriteCanvas.width, top,
-            0, -bodyH - topH, drawW, topH);
-          ctx.drawImage(spriteCanvas, 0, top, spriteCanvas.width, body, 0, -bodyH, drawW, bodyH);
-          if (tail > 0) ctx.drawImage(spriteCanvas, 0, base, spriteCanvas.width, spriteCanvas.height-base,
-            0, 0, drawW, Math.min(room, tail));
-        }
+        const fitted = fitLoops(spriteCanvas, spriteCanvas.height * token.glyph.baselineRatio,
+          refH, maxTop / scale, room / scale);
+        ctx.drawImage(fitted.image, 0, -fitted.baseline * scale, drawW, fitted.image.height * scale);
         ctx.restore();
 
         const isLastInWord = tIdx === word.tokens.length - 1;
@@ -623,6 +610,8 @@ export async function renderComposedPageToCanvas(
 
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   if (typeof document !== 'undefined' && document.fonts?.ready) {
     await Promise.race([

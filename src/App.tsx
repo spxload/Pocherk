@@ -1,3 +1,4 @@
+import { applyChoices, loadChoices, saveChoices, type Choices } from './modules/handwriting-bank/variants';
 import React, { useCallback, useEffect, useState } from 'react';
 import { PenTool, Sparkles, Sliders, Printer } from 'lucide-react';
 import type { ParsedDocument } from './types/print';
@@ -47,6 +48,14 @@ export default function App() {
     }
   });
   const [bank, setBank] = useState<HandwritingBank>(() => createDefaultHandwritingBank());
+  const [selection, setSelection] = useState<{id: string; value: Choices} | null>(null);
+  const choices = React.useMemo(() => selection?.id === bank.id ? selection.value : loadChoices(bank.id),
+    [selection, bank.id]);
+  const choose = (value: Choices) => {
+    saveChoices(bank.id, value);
+    setSelection({id: bank.id, value});
+  };
+  const writingBank = React.useMemo(() => applyChoices(bank, choices), [bank, choices]);
   const [paper, setPaper] = useState<PaperCalibration>(() => loadSavedPaperCalibration());
   const [seed, setSeed] = useState<number>(2026);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
@@ -110,10 +119,10 @@ export default function App() {
   const handleExportConspectPdf = async () => {
     setIsExportingPdf(true);
     try {
-      const composed = composeHandwrittenDocument(text, bank, paper, seed);
+      const composed = composeHandwrittenDocument(text, writingBank, paper, seed);
       const bytes = await exportHandwrittenPagesToPdfBytes(
         composed.pages,
-        bank,
+        writingBank,
         paper,
         seed
       );
@@ -149,7 +158,7 @@ export default function App() {
   const handleSendConspectToDuplex = async () => {
     setIsExportingPdf(true);
     try {
-      const composed = composeHandwrittenDocument(text, bank, paper, seed);
+      const composed = composeHandwrittenDocument(text, writingBank, paper, seed);
       const firstLine = text
         .split('\n')
         .map((l) => l.replace(/^[#@\s]+/, '').trim())
@@ -157,7 +166,7 @@ export default function App() {
       const parsedDoc = await buildParsedDocumentFromHandwrittenPages(
         firstLine || 'Рукописный конспект',
         composed.pages,
-        bank,
+        writingBank,
         paper,
         seed
       );
@@ -279,7 +288,10 @@ export default function App() {
             onReplaceBank={handleReplaceBank}
             text={text}
             onChangeText={handleTextChange}
-            bank={bank}
+            bank={writingBank}
+            originalBank={bank}
+            choices={choices}
+            onChoice={choose}
             onUpdateStyle={handleUpdateStyle}
             paper={paper}
             onChangePaper={handleChangePaper}
