@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PenTool, Sparkles, Sliders, Printer } from 'lucide-react';
 import type { ParsedDocument } from './types/print';
 import type { HandwritingBank, HandwritingStyleDNA } from './modules/handwriting-bank/types';
@@ -19,6 +19,12 @@ import {
   type Choices,
 } from './modules/handwriting-bank/variants';
 import {
+  resolveCompareSlot,
+  shouldApplyCodexAsyncLoad,
+  type CodexSlotStatus,
+  type CompareEngineMode,
+} from './modules/handwriting-bank/compareSlot';
+import {
   loadSavedPaperCalibration,
   savePaperCalibration,
   type PaperCalibration,
@@ -36,7 +42,7 @@ import {
   sharePdfArtifact,
   triggerPdfAnchorDownload,
 } from './utils/pdfExporter';
-import { ConspectWorkspace, type CompareEngineMode } from './modules/workspace-ui/ConspectWorkspace';
+import { ConspectWorkspace } from './modules/workspace-ui/ConspectWorkspace';
 import { HandwritingClonerView } from './modules/workspace-ui/HandwritingClonerView';
 import { PaperCalibrationView } from './modules/workspace-ui/PaperCalibrationView';
 import { DuplexWorkspace } from './modules/duplex-workspace/DuplexWorkspace';
@@ -56,6 +62,8 @@ export default function App() {
   });
   const [bank, setBank] = useState<HandwritingBank>(() => createDefaultHandwritingBank());
   const [codexBank, setCodexBank] = useState<HandwritingBank | null>(null);
+  const [codexStatus, setCodexStatus] = useState<CodexSlotStatus>('idle');
+  const codexLoadGenRef = useRef(0);
   const [compareMode, setCompareMode] = useState<CompareEngineMode>(() => {
     try {
       const saved = localStorage.getItem('pocherk:compare-mode');
@@ -76,35 +84,58 @@ export default function App() {
     }
   }, []);
 
-  // Load persisted Codex JSON bank (or GitHub branch template fallback) when 'codex-only' is active
+  // Load persisted Codex JSON bank (or built-in C bank) when 'codex-only' is entered,
+  // guarded by generation counter so a late async response never overwrites a manual import.
   useEffect(() => {
-    if (compareMode === 'codex-only' && !codexBank) {
-      void loadCodexHandwritingBank().then((loaded) => {
-        if (loaded) {
-          setCodexBank((cur) => cur ?? loaded);
+    if (compareMode !== 'codex-only' || codexStatus !== 'idle') return;
+    const gen = ++codexLoadGenRef.current;
+    setCodexStatus('loading');
+    void loadCodexHandwritingBank()
+      .then((loaded) => {
+        if (!shouldApplyCodexAsyncLoad(gen, codexLoadGenRef.current)) return;
+        if (loaded && loaded.glyphs.length > 0) {
+          setCodexBank(loaded);
+          setCodexStatus('ready');
+        } else {
+          setCodexBank(null);
+          setCodexStatus('unavailable');
         }
+      })
+      .catch(() => {
+        if (!shouldApplyCodexAsyncLoad(gen, codexLoadGenRef.current)) return;
+        setCodexBank(null);
+        setCodexStatus('unavailable');
       });
-    }
-  }, [compareMode, codexBank]);
+  }, [compareMode, codexStatus]);
 
-  const activeSourceBank =
-    compareMode === 'codex-only' && codexBank ? codexBank : bank;
-  const enableCodexEngine = compareMode !== 'real-only';
+  const compareSlot = resolveCompareSlot({
+    compareMode,
+    primaryBank: bank,
+    codexBank,
+    codexStatus,
+  });
+  const activeSourceBank = compareSlot.activeBank;
+  const enableCodexEngine = compareSlot.enableCodexEngine;
+  const variantSlot = compareSlot.variantSlot;
 
-  const [selection, setSelection] = useState<{ id: string; value: Choices } | null>(null);
-  const choices = React.useMemo(
-    () => (selection?.id === activeSourceBank.id ? selection.value : loadChoices(activeSourceBank.id)),
-    [selection, activeSourceBank.id]
-  );
+  const [selection, setSelection] = useState<{ key: string; value: Choices } | null>(null);
+  const activeSelectionKey = activeSourceBank ? `${variantSlot}:${activeSourceBank.id}` : '';
+  const choices = React.useMemo(() => {
+    if (!activeSourceBank) return {};
+    return selection?.key === activeSelectionKey
+      ? selection.value
+      : loadChoices(activeSourceBank.id, variantSlot);
+  }, [selection, activeSelectionKey, activeSourceBank, variantSlot]);
   const handleChangeChoices = useCallback(
     (value: Choices) => {
-      saveChoices(activeSourceBank.id, value);
-      setSelection({ id: activeSourceBank.id, value });
+      if (!activeSourceBank) return;
+      saveChoices(activeSourceBank.id, value, variantSlot);
+      setSelection({ key: `${variantSlot}:${activeSourceBank.id}`, value });
     },
-    [activeSourceBank.id]
+    [activeSourceBank, variantSlot]
   );
   const writingBank = React.useMemo(
-    () => applyChoices(activeSourceBank, choices),
+    () => (activeSourceBank ? applyChoices(activeSourceBank, choices) : null),
     [activeSourceBank, choices]
   );
 
@@ -142,12 +173,11 @@ export default function App() {
   const handleReplaceBank = useCallback(
     (next: HandwritingBank) => {
       if (compareMode === 'codex-only') {
-        const codexImported: HandwritingBank = {
-          ...next,
-          id: next.id === 'bank-personal-default' ? `bank-codex-${Date.now()}` : next.id,
-        };
-        setCodexBank(codexImported);
-        void saveCodexHandwritingBank(codexImported);
+        // Invalidate any in-flight async load so a late response never overwrites manual import
+        codexLoadGenRef.current += 1;
+        setCodexBank(next);
+        setCodexStatus('ready');
+        void saveCodexHandwritingBank(next);
         return;
       }
       setBank(next);
@@ -165,6 +195,7 @@ export default function App() {
             ...prev,
             updatedAt: Date.now(),
             style: clampStyleDNA({ ...prev.style, ...patch }),
+            ...(prev.useTrajectories === false ? { useTrajectories: false } : {}),
           };
           void saveCodexHandwritingBank(next);
           return next;
@@ -176,6 +207,7 @@ export default function App() {
           ...prev,
           updatedAt: Date.now(),
           style: clampStyleDNA({ ...prev.style, ...patch }),
+          ...(prev.useTrajectories === false ? { useTrajectories: false } : {}),
         };
         void saveHandwritingBank(next);
         return next;
@@ -197,6 +229,10 @@ export default function App() {
   };
 
   const handleExportConspectPdf = async () => {
+    if (!writingBank) {
+      showNotice('Банк C ещё не загружен — импортируйте JSON или переключитесь на A/B.');
+      return;
+    }
     setIsExportingPdf(true);
     try {
       const composed = composeHandwrittenDocument(text, writingBank, paper, seed);
@@ -238,6 +274,10 @@ export default function App() {
   };
 
   const handleSendConspectToDuplex = async () => {
+    if (!writingBank) {
+      showNotice('Банк C ещё не загружен — импортируйте JSON или переключитесь на A/B.');
+      return;
+    }
     setIsExportingPdf(true);
     try {
       const composed = composeHandwrittenDocument(text, writingBank, paper, seed);
@@ -317,7 +357,7 @@ export default function App() {
           {activeTab === 'conspect' && (
             <button
               type="button"
-              disabled={isExportingPdf}
+              disabled={isExportingPdf || !compareSlot.canEditOrExport}
               onClick={() => void handleExportConspectPdf()}
               className="min-h-[38px] px-3.5 sm:px-4 py-1.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
             >
@@ -372,6 +412,7 @@ export default function App() {
             onChangeText={handleTextChange}
             bank={writingBank}
             originalBank={activeSourceBank}
+            codexStatus={compareSlot.codexStatus}
             choices={choices}
             onChoice={handleChangeChoices}
             onReplaceBank={handleReplaceBank}

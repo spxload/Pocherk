@@ -10,6 +10,39 @@ import {
 } from './symbolStrokeRenderer';
 import { fitLoops } from './loopFit';
 import { measureEnds, penLink, type InkPoint } from './penLinks';
+import { supported, place, plan, ink } from './penMotion.js';
+
+export function shouldUseWordTrajectories(
+  tokens: readonly MatchedToken[],
+  bank: HandwritingBank,
+  enableCodexEngine: boolean
+): boolean {
+  return (
+    enableCodexEngine &&
+    bank.useTrajectories !== false &&
+    tokens.length > 0 &&
+    tokens.every((t) => supported(t.glyph))
+  );
+}
+
+export function getBankTrajectoryStats(bank: HandwritingBank | null | undefined): {
+  available: boolean;
+  supportedCount: number;
+  totalCount: number;
+} {
+  if (!bank || !bank.glyphs.length) {
+    return { available: false, supportedCount: 0, totalCount: 0 };
+  }
+  let supportedCount = 0;
+  for (const g of bank.glyphs) {
+    if (supported(g)) supportedCount++;
+  }
+  return {
+    available: supportedCount > 0,
+    supportedCount,
+    totalCount: bank.glyphs.length,
+  };
+}
 
 // Key by GlyphSample object identity so imported JSON banks reusing IDs never collide
 const tintedSpriteCache = new WeakMap<GlyphSample, Map<string, HTMLCanvasElement>>();
@@ -292,9 +325,12 @@ function renderComposedLine(
     ctx.translate(wordXPx, wordBaselinePx);
     ctx.rotate((word.dynamics.tiltDeg * (options.inTableCell ? 0.55 : 1.0) * Math.PI) / 180);
 
+    const useCodexEngine = options.enableCodexEngine !== false;
+    const useMotion = shouldUseWordTrajectories(word.tokens, bank, useCodexEngine);
+    const paths: ReturnType<typeof place>[] = [];
+    const unit = targetXHeightPx / 40;
     let cursorPx = 0;
     let previousEnd: InkPoint | null = null;
-    const useCodexEngine = options.enableCodexEngine !== false;
 
     for (let tIdx = 0; tIdx < word.tokens.length; tIdx++) {
       const token: MatchedToken = word.tokens[tIdx];
@@ -309,75 +345,95 @@ function renderComposedLine(
         ? getCachedTintedSprite(token.glyph, style.inkColorHex)
         : null;
 
-      if (token.glyph && spriteCanvas) {
-        // Real / calibrated personal handwriting alpha-sprite with optical bearings!
-        // Real photo glyphs already carry natural pen variation, so keep synthetic micro-jitter gentle.
+      if (token.glyph && (useMotion || spriteCanvas)) {
+        // Real / calibrated personal handwriting alpha-sprite or pen trajectory with optical bearings
         const spriteScaleJitter = 0.985 + rng() * 0.03;
         const spriteYShift = (rng() - 0.5) * 0.08 * pxPerMm;
         const refH = Math.max(8, token.glyph.refXHeightPx);
         const scale = (targetXHeightPx / refH) * spriteScaleJitter;
-        const drawW = spriteCanvas.width * scale * line.dynamics.effectiveWidthScale;
-        const drawH = spriteCanvas.height * scale;
+        const glyphW = spriteCanvas ? spriteCanvas.width : token.glyph.width;
+        const glyphH = spriteCanvas ? spriteCanvas.height : token.glyph.height;
+        const drawW = glyphW * scale * line.dynamics.effectiveWidthScale;
+        const drawH = glyphH * scale;
         const baselineInImg = drawH * token.glyph.baselineRatio;
         const lbPx =
           (token.glyph.leftBearing ?? 0) * targetXHeightPx * spriteScaleJitter * line.dynamics.effectiveWidthScale;
         const rbPx =
           (token.glyph.rightBearing ?? 0) * targetXHeightPx * spriteScaleJitter * line.dynamics.effectiveWidthScale;
 
-        ctx.save();
-        ctx.globalAlpha = charAlpha;
         const extraTilt = ((rng() - 0.5) * 0.9 * Math.PI) / 180;
 
-        if (useCodexEngine) {
-          const ends = measureEnds(spriteCanvas, token.glyph);
-          if (ends) {
-            const point = (p: InkPoint): InkPoint => ({
-              x: cursorPx + lbPx + (p.x * drawW) / spriteCanvas.width - extraTilt * p.y * scale,
-              y: spriteYShift + p.y * scale + (extraTilt * p.x * drawW) / spriteCanvas.width,
-            });
-            if (previousEnd && /^\p{Ll}/u.test(token.text)) {
-              penLink(
-                ctx,
-                previousEnd,
-                point(ends.start),
-                targetXHeightPx,
-                style.inkColorHex,
-                charAlpha,
-                style.cursiveJoin
-              );
+        if (useMotion) {
+          previousEnd = null;
+          const step = (options.lineStep ?? 5) * pxPerMm;
+          paths.push(
+            place(
+              token.glyph,
+              (cursorPx + lbPx) / unit,
+              spriteYShift / unit,
+              (scale * line.dynamics.effectiveWidthScale) / unit,
+              scale / unit,
+              extraTilt,
+              charAlpha,
+              Math.max(68.8, (step * 0.83) / unit),
+              Math.min(64.8, Math.max(34, step / unit - 46.4))
+            )
+          );
+        } else if (spriteCanvas) {
+          ctx.save();
+          ctx.globalAlpha = charAlpha;
+
+          if (useCodexEngine) {
+            const ends = measureEnds(spriteCanvas, token.glyph);
+            if (ends) {
+              const point = (p: InkPoint): InkPoint => ({
+                x: cursorPx + lbPx + (p.x * drawW) / spriteCanvas.width - extraTilt * p.y * scale,
+                y: spriteYShift + p.y * scale + (extraTilt * p.x * drawW) / spriteCanvas.width,
+              });
+              if (previousEnd && /^\p{Ll}/u.test(token.text)) {
+                penLink(
+                  ctx,
+                  previousEnd,
+                  point(ends.start),
+                  targetXHeightPx,
+                  style.inkColorHex,
+                  charAlpha,
+                  style.cursiveJoin
+                );
+              }
+              previousEnd = point(ends.end);
+            } else {
+              previousEnd = null;
             }
-            previousEnd = point(ends.end);
           } else {
             previousEnd = null;
           }
-        } else {
-          previousEnd = null;
+
+          ctx.translate(cursorPx + lbPx, spriteYShift);
+          ctx.rotate(extraTilt);
+
+          if (useCodexEngine) {
+            // Fit tall loops into available line spacing without distorting letter bodies
+            const step = (options.lineStep ?? 5) * pxPerMm;
+            const room = Math.min(
+              1.62 * targetXHeightPx,
+              Math.max(0.85 * targetXHeightPx, step - 1.16 * targetXHeightPx)
+            );
+            const maxTop = Math.max(1.72 * targetXHeightPx, step * 0.83);
+            const fitted = fitLoops(
+              spriteCanvas,
+              spriteCanvas.height * token.glyph.baselineRatio,
+              refH,
+              maxTop / scale,
+              room / scale
+            );
+            ctx.drawImage(fitted.image, 0, -fitted.baseline * scale, drawW, fitted.image.height * scale);
+          } else {
+            ctx.drawImage(spriteCanvas, 0, -baselineInImg, drawW, drawH);
+          }
+
+          ctx.restore();
         }
-
-        ctx.translate(cursorPx + lbPx, spriteYShift);
-        ctx.rotate(extraTilt);
-
-        if (useCodexEngine) {
-          // Fit tall loops into available line spacing without distorting letter bodies
-          const step = (options.lineStep ?? 5) * pxPerMm;
-          const room = Math.min(
-            1.62 * targetXHeightPx,
-            Math.max(0.85 * targetXHeightPx, step - 1.16 * targetXHeightPx)
-          );
-          const maxTop = Math.max(1.72 * targetXHeightPx, step * 0.83);
-          const fitted = fitLoops(
-            spriteCanvas,
-            spriteCanvas.height * token.glyph.baselineRatio,
-            refH,
-            maxTop / scale,
-            room / scale
-          );
-          ctx.drawImage(fitted.image, 0, -fitted.baseline * scale, drawW, fitted.image.height * scale);
-        } else {
-          ctx.drawImage(spriteCanvas, 0, -baselineInImg, drawW, drawH);
-        }
-
-        ctx.restore();
 
         const isLastInWord = tIdx === word.tokens.length - 1;
         const intraWordKernPx = isLastInWord ? 0 : style.letterSpacing * targetXHeightPx * 0.58;
@@ -459,6 +515,16 @@ function renderComposedLine(
 
         ctx.restore();
         cursorPx += measuredW + style.letterSpacing * targetXHeightPx * 0.4;
+      }
+    }
+
+    if (paths.length) {
+      const route = plan(paths, style.cursiveJoin);
+      if (!ink(ctx, route, unit, style.inkColorHex)) {
+        // Bound offscreen memory for unusually long unbroken strings
+        for (const path of paths) {
+          ink(ctx, plan([path], 0), unit, style.inkColorHex);
+        }
       }
     }
 

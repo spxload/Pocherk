@@ -44,6 +44,7 @@ async function readStoredBankByKey(key: string): Promise<HandwritingBank | null>
         resolve({
           ...result,
           style: clampStyleDNA(result.style),
+          ...(result.useTrajectories === false ? { useTrajectories: false } : {}),
           verificationHistory: Array.isArray(result.verificationHistory)
             ? result.verificationHistory
             : [],
@@ -69,6 +70,7 @@ async function writeStoredBankByKey(key: string, bank: HandwritingBank): Promise
         ...bank,
         updatedAt: Date.now(),
         style: clampStyleDNA(bank.style),
+        ...(bank.useTrajectories === false ? { useTrajectories: false } : {}),
       };
       const req = store.put(sanitized, key);
       req.onsuccess = () => resolve();
@@ -237,6 +239,7 @@ export function parseBankBackup(rawJson: string): HandwritingBank {
     name: typeof candidate.name === 'string' ? candidate.name : 'Импортированный почерк',
     updatedAt: Date.now(),
     style: clampStyleDNA(candidate.style),
+    ...(candidate.useTrajectories === false ? { useTrajectories: false } : {}),
     glyphs: candidate.glyphs.filter(
       (g) => g && typeof g.text === 'string' && typeof g.alphaPngDataUrl === 'string'
     ),

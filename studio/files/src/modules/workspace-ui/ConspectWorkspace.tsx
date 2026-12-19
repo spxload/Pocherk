@@ -16,6 +16,7 @@ import {
 import type { HandwritingBank, HandwritingStyleDNA } from '../handwriting-bank/types';
 import { isLegacySyntheticBank, parseBankBackup } from '../handwriting-bank/storage';
 import type { Choices } from '../handwriting-bank/variants';
+import type { CodexSlotStatus, CompareEngineMode } from '../handwriting-bank/compareSlot';
 import { VariantPanel } from './VariantPanel';
 import {
   PAPER_PRESETS,
@@ -31,7 +32,10 @@ import {
   convertDocxToConspect,
 } from '../layout-engine/docxToConspect';
 import { INK_SHADE_PRESETS } from '../ink-renderer/inkPalette';
-import { renderComposedPageToCanvas } from '../ink-renderer/sheetRenderer';
+import {
+  getBankTrajectoryStats,
+  renderComposedPageToCanvas,
+} from '../ink-renderer/sheetRenderer';
 
 const QUICK_SYMBOLS = [
   'Δ',
@@ -63,13 +67,14 @@ const QUICK_SYMBOLS = [
   '§',
 ];
 
-export type CompareEngineMode = 'real-only' | 'merged' | 'codex-only';
+export type { CompareEngineMode };
 
 interface ConspectWorkspaceProps {
   text: string;
   onChangeText: (next: string) => void;
-  bank: HandwritingBank;
-  originalBank: HandwritingBank;
+  bank: HandwritingBank | null;
+  originalBank: HandwritingBank | null;
+  codexStatus: CodexSlotStatus;
   choices: Choices;
   onChoice: (next: Choices) => void;
   onReplaceBank: (bank: HandwritingBank) => void;
@@ -91,6 +96,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
   onChangeText,
   bank,
   originalBank,
+  codexStatus,
   choices,
   onChoice,
   onReplaceBank,
@@ -121,22 +127,23 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
   const [importError, setImportError] = useState<string | null>(null);
 
   const composed = useMemo(
-    () => composeHandwrittenDocument(text, bank, paper, seed),
+    () => (bank ? composeHandwrittenDocument(text, bank, paper, seed) : null),
     [text, bank, paper, seed]
   );
 
-  const safePageIdx = Math.min(activePageIndex, Math.max(0, composed.pages.length - 1));
-  const currentPage = composed.pages[safePageIdx];
+  const pageCount = composed?.pages.length ?? 0;
+  const safePageIdx = Math.min(activePageIndex, Math.max(0, pageCount - 1));
+  const currentPage = composed?.pages[safePageIdx] ?? null;
 
   useEffect(() => {
-    if (activePageIndex >= composed.pages.length && composed.pages.length > 0) {
-      setActivePageIndex(composed.pages.length - 1);
+    if (activePageIndex >= pageCount && pageCount > 0) {
+      setActivePageIndex(pageCount - 1);
     }
-  }, [activePageIndex, composed.pages.length]);
+  }, [activePageIndex, pageCount]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !currentPage) return;
+    if (!canvas || !currentPage || !bank) return;
     let cancelled = false;
     const buffer = document.createElement('canvas');
     void renderComposedPageToCanvas(buffer, currentPage, bank, paper, {
@@ -312,9 +319,30 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
   };
 
   const activePunchMeta = PUNCH_HOLE_PRESETS.find((p) => p.id === paper.punchHolePreset);
-  const userGlyphCount = bank.glyphs.length;
+  const userGlyphCount = bank?.glyphs.length ?? 0;
   const isCodexLegacyPlaceholder =
-    compareMode === 'codex-only' && isLegacySyntheticBank(originalBank);
+    compareMode === 'codex-only' && Boolean(originalBank) && isLegacySyntheticBank(originalBank);
+  const isCodexSlotEmpty = compareMode === 'codex-only' && !bank;
+  const trajectoryStats = useMemo(() => getBankTrajectoryStats(originalBank), [originalBank]);
+  const trajectoriesEnabled =
+    enableCodexEngine && trajectoryStats.available && originalBank?.useTrajectories !== false;
+  const slotModeLabel =
+    compareMode === 'real-only'
+      ? 'A · Основной банк'
+      : compareMode === 'merged'
+        ? 'B · Основной банк + движок'
+        : 'C · Отдельный банк Codex';
+  const renderMethodLabel = !bank
+    ? codexStatus === 'loading'
+      ? 'Загрузка отдельного банка C…'
+      : 'Банк C не загружен'
+    : !enableCodexEngine
+      ? 'Отрисовка: PNG-спрайты (движок выключен)'
+      : trajectoriesEnabled
+        ? 'Отрисовка: траектории пера (где есть данные) + PNG'
+        : trajectoryStats.available
+          ? 'Отрисовка: PNG + связки (траектории отключены)'
+          : 'Отрисовка: PNG + связки (в банке только PNG)';
 
   return (
     <div className="flex-1 min-h-0 w-full max-w-full flex flex-col overflow-hidden">
@@ -342,7 +370,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                 : 'text-slate-600'
             }`}
           >
-            Листы ({composed.pages.length})
+            Листы ({pageCount})
           </button>
           <button
             type="button"
@@ -360,7 +388,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
         <button
           type="button"
           onClick={onSendToDuplex}
-          disabled={isExporting}
+          disabled={isExporting || !bank}
           className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
         >
           В дуплекс
@@ -392,15 +420,23 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
           <div className="px-3 sm:px-4 py-3 border-b border-slate-200 space-y-2.5 shrink-0">
             <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2">
               <div className="text-xs text-slate-600 font-mono-tabular whitespace-nowrap shrink-0">
-                <span className="font-semibold text-slate-900">{composed.stats.totalWords} сл.</span>
-                {composed.stats.tablesCount > 0 && (
+                {composed ? (
                   <>
+                    <span className="font-semibold text-slate-900">{composed.stats.totalWords} сл.</span>
+                    {composed.stats.tablesCount > 0 && (
+                      <>
+                        <span aria-hidden="true"> · </span>
+                        <span>{composed.stats.tablesCount} табл.</span>
+                      </>
+                    )}
                     <span aria-hidden="true"> · </span>
-                    <span>{composed.stats.tablesCount} табл.</span>
+                    <span>{pageCount} стр.</span>
                   </>
+                ) : (
+                  <span className="text-slate-500">
+                    {codexStatus === 'loading' ? 'Загрузка C…' : 'Банк C не загружен'}
+                  </span>
                 )}
-                <span aria-hidden="true"> · </span>
-                <span>{composed.pages.length} стр.</span>
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
@@ -527,16 +563,35 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
               />
             </div>
 
-            {/* Active handwriting bank status + JSON import + Codex line-step & variant controls */}
+            {/* Active handwriting bank status + JSON import + trajectory & line-step controls */}
             <div className="pt-1 border-t border-slate-200 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <p className="text-xs font-semibold text-slate-900 truncate">{bank.name}</p>
-                  <p className="text-xs text-slate-500 font-mono-tabular mt-0.5">
-                    {userGlyphCount > 0
-                      ? `${userGlyphCount} образцов · ${composed.stats.ligaturesUsed} связок · ${composed.stats.wholeWordsUsed} целых слов`
-                      : 'Базовый живой курсив · загрузите фото своего почерка'}
+                  <p className="text-[11px] font-semibold text-slate-500">{slotModeLabel}</p>
+                  <p className="text-xs font-semibold text-slate-900 truncate mt-0.5">
+                    {bank
+                      ? bank.name
+                      : codexStatus === 'loading'
+                        ? 'Загрузка отдельного банка C…'
+                        : 'Отдельный банк C не загружен'}
                   </p>
+                  <p className="text-xs text-slate-500 font-mono-tabular mt-0.5">
+                    {bank && composed
+                      ? userGlyphCount > 0
+                        ? `${userGlyphCount} образцов · ${composed.stats.ligaturesUsed} связок · ${composed.stats.wholeWordsUsed} целых слов`
+                        : 'Базовый живой курсив · загрузите фото своего почерка'
+                      : 'Основной банк A/B изолирован и не подменяет C'}
+                  </p>
+                  {bank && (
+                    <div className="text-[11px] text-slate-600 mt-1 space-y-0.5" data-testid="bank-trajectory-status">
+                      <p>
+                        {trajectoryStats.available
+                          ? `Траектории в банке: доступны (${trajectoryStats.supportedCount}/${trajectoryStats.totalCount})`
+                          : 'Траектории в банке: нет (только PNG)'}
+                      </p>
+                      <p className="text-slate-500">{renderMethodLabel}</p>
+                    </div>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <label className="relative inline-flex items-center px-2.5 py-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-xs font-semibold text-blue-800 whitespace-nowrap cursor-pointer">
@@ -553,17 +608,21 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                       }}
                     />
                   </label>
-                  <button
-                    type="button"
-                    onClick={onOpenClonerTab}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer"
-                  >
-                    {userGlyphCount > 0 ? 'Обновить' : 'Клонировать'}
-                  </button>
+                  {compareMode !== 'codex-only' && (
+                    <button
+                      type="button"
+                      onClick={onOpenClonerTab}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer"
+                    >
+                      {userGlyphCount > 0 ? 'Обновить' : 'Клонировать'}
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {userGlyphCount > 0 &&
+              {bank &&
+                composed &&
+                userGlyphCount > 0 &&
                 (composed.stats.reconstructed.size > 0 || composed.stats.outsideBank.size > 0) && (
                   <div className="text-[11px] text-slate-500 break-words space-y-0.5" aria-live="polite">
                     {composed.stats.reconstructed.size > 0 && (
@@ -576,6 +635,27 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                     )}
                   </div>
                 )}
+
+              {originalBank && trajectoryStats.available && (
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={originalBank.useTrajectories !== false}
+                    disabled={!enableCodexEngine}
+                    onChange={(e) =>
+                      onReplaceBank({
+                        ...originalBank,
+                        useTrajectories: e.target.checked,
+                      })
+                    }
+                    className="accent-blue-700 disabled:opacity-50"
+                  />
+                  <span>
+                    Писать по траекториям и подбирать соединения
+                    {!enableCodexEngine ? ' (доступно в B/C)' : ''}
+                  </span>
+                </label>
+              )}
 
               {paper.pattern === 'grid' && (
                 <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
@@ -595,9 +675,10 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
               )}
             </div>
 
-            <VariantPanel bank={originalBank} choices={choices} onChange={onChoice} />
+            {originalBank && <VariantPanel bank={originalBank} choices={choices} onChange={onChoice} />}
 
-            {/* Collapsible Physics & Pen Controls */}
+            {/* Collapsible Physics & Pen Controls (hidden/disabled while C has no loaded bank) */}
+            {bank && (
             <div className="border-t border-slate-200 pt-4 space-y-4">
               <button
                 type="button"
@@ -791,6 +872,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                 </div>
               )}
             </div>
+            )}
           </div>
 
           {/* Left Rail Footer Actions */}
@@ -798,7 +880,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                disabled={isExporting}
+                disabled={isExporting || !bank}
                 onClick={onExportPdf}
                 className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50"
               >
@@ -807,7 +889,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
               </button>
               <button
                 type="button"
-                disabled={isExporting}
+                disabled={isExporting || !bank}
                 onClick={onSendToDuplex}
                 className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50"
               >
@@ -965,15 +1047,16 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                   <ChevronLeft className="w-4 h-4" />
                 </button>
                 <span className="px-1.5 sm:px-2 text-[11px] sm:text-xs font-mono-tabular font-semibold text-slate-800 whitespace-nowrap">
-                  {safePageIdx + 1} / {composed.pages.length} ·{' '}
-                  {currentPage?.side === 'front' ? 'лицо' : 'оборот'}
+                  {pageCount > 0
+                    ? `${safePageIdx + 1} / ${pageCount} · ${currentPage?.side === 'front' ? 'лицо' : 'оборот'}`
+                    : '—'}
                 </span>
                 <button
                   type="button"
                   aria-label="Следующая страница"
-                  disabled={safePageIdx >= composed.pages.length - 1}
+                  disabled={safePageIdx >= pageCount - 1 || pageCount === 0}
                   onClick={() =>
-                    setActivePageIndex((i) => Math.min(composed.pages.length - 1, i + 1))
+                    setActivePageIndex((i) => Math.min(Math.max(0, pageCount - 1), i + 1))
                   }
                   className="p-1 sm:p-1.5 rounded-md text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
                 >
@@ -986,56 +1069,108 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
           {/* Sheet Stage — strictly locked vertically (no accidental horizontal wobble) */}
           <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden lock-pan-y p-3 sm:p-6 flex flex-col items-center">
             <div className="w-full max-w-[660px] flex flex-col items-center">
-              {isCodexLegacyPlaceholder && (
-                <div className="mb-3 w-full rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
-                  <span className="leading-snug">
-                    В ветке GitHub у Codex лежит старый шрифтовой шаблон (свой .json он не пушил в репозиторий). Загрузите .json от Codex сюда — «Мой вариант» сохранится.
-                  </span>
-                  <label className="relative inline-flex items-center px-2.5 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer">
-                    <span>Загрузить .json от Codex</span>
-                    <input
-                      type="file"
-                      accept=".json,application/json,text/plain"
-                      aria-label="Загрузить JSON почерка от Codex"
-                      className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) void handleImportDocumentFile(file);
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
+              {isCodexSlotEmpty ? (
+                <div
+                  data-testid="codex-slot-empty"
+                  className="mt-8 w-full rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4 text-center"
+                >
+                  <div className="space-y-1">
+                    <p className="text-sm font-bold text-slate-900">
+                      {codexStatus === 'loading'
+                        ? 'Загрузка отдельного банка C…'
+                        : 'Отдельный банк C недоступен'}
+                    </p>
+                    <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
+                      {codexStatus === 'loading'
+                        ? 'Ожидается загрузка отдельного банка Codex. Основной банк A/B не подставляется вместо C.'
+                        : 'Отдельный банк Codex не найден. Загрузите свой JSON-файл в слот C или вернитесь в режим A/B.'}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <label className="relative inline-flex items-center px-3.5 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold whitespace-nowrap cursor-pointer">
+                      <span>Загрузить .json в C</span>
+                      <input
+                        type="file"
+                        accept=".json,application/json,text/plain"
+                        aria-label="Загрузить JSON в слот C"
+                        className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) void handleImportDocumentFile(file);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => onChangeCompareMode('real-only')}
+                      className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                    >
+                      Вернуться в A (Мой вариант)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangeCompareMode('merged')}
+                      className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                    >
+                      Вернуться в B (Мой + Codex)
+                    </button>
+                  </div>
                 </div>
+              ) : (
+                <>
+                  {isCodexLegacyPlaceholder && (
+                    <div className="mb-3 w-full rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                      <span className="leading-snug">
+                        В ветке GitHub у Codex лежит старый шрифтовой шаблон (свой .json он не пушил в репозиторий). Загрузите .json от Codex сюда — «Мой вариант» сохранится.
+                      </span>
+                      <label className="relative inline-flex items-center px-2.5 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer">
+                        <span>Загрузить .json от Codex</span>
+                        <input
+                          type="file"
+                          accept=".json,application/json,text/plain"
+                          aria-label="Загрузить JSON почерка от Codex"
+                          className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) void handleImportDocumentFile(file);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
+                  )}
+
+                  <div className="mb-2.5 w-full flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] sm:text-xs text-slate-500 font-mono-tabular">
+                    <span>
+                      {paper.printA5OnA4WithBleed && paper.paperFormat === 'A5'
+                        ? `A5 (${paper.widthMm}×${paper.heightMm} мм) на A4 · вылет +${(paper.bleedMm ?? 3).toFixed(0)} мм`
+                        : `${paper.paperFormat} (${paper.widthMm}×${paper.heightMm} мм)`}
+                      {paper.pattern === 'grid' ? ` · клетка ${paper.gridPitchMm.toFixed(1)} мм` : ''}
+                      {' · '}
+                      {paper.inkOnlyForPrint && paper.pattern !== 'blank'
+                        ? 'только чернила'
+                        : paper.pattern === 'blank'
+                          ? 'чистый лист'
+                          : 'печать с клеткой'}
+                      {paper.punchHolePreset !== 'none' && paper.printPunchMarks && activePunchMeta
+                        ? ` · ⊕ ${activePunchMeta.shortLabel}`
+                        : ''}
+                    </span>
+                    <span>
+                      Переносов: {composed?.stats.hyphenatedWords ?? 0} · Вариант #{seed % 1000}
+                    </span>
+                  </div>
+
+                  <div className="w-full bg-white shadow-[0_14px_38px_-14px_rgba(15,23,42,0.22)] border border-slate-300/80 rounded-sm overflow-hidden select-none">
+                    <canvas
+                      ref={canvasRef}
+                      data-testid="conspect-sheet-canvas"
+                      className="w-full h-auto block pointer-events-none"
+                    />
+                  </div>
+                </>
               )}
-
-              <div className="mb-2.5 w-full flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] sm:text-xs text-slate-500 font-mono-tabular">
-                <span>
-                  {paper.printA5OnA4WithBleed && paper.paperFormat === 'A5'
-                    ? `A5 (${paper.widthMm}×${paper.heightMm} мм) на A4 · вылет +${(paper.bleedMm ?? 3).toFixed(0)} мм`
-                    : `${paper.paperFormat} (${paper.widthMm}×${paper.heightMm} мм)`}
-                  {paper.pattern === 'grid' ? ` · клетка ${paper.gridPitchMm.toFixed(1)} мм` : ''}
-                  {' · '}
-                  {paper.inkOnlyForPrint && paper.pattern !== 'blank'
-                    ? 'только чернила'
-                    : paper.pattern === 'blank'
-                      ? 'чистый лист'
-                      : 'печать с клеткой'}
-                  {paper.punchHolePreset !== 'none' && paper.printPunchMarks && activePunchMeta
-                    ? ` · ⊕ ${activePunchMeta.shortLabel}`
-                    : ''}
-                </span>
-                <span>
-                  Переносов: {composed.stats.hyphenatedWords} · Вариант #{seed % 1000}
-                </span>
-              </div>
-
-              <div className="w-full bg-white shadow-[0_14px_38px_-14px_rgba(15,23,42,0.22)] border border-slate-300/80 rounded-sm overflow-hidden select-none">
-                <canvas
-                  ref={canvasRef}
-                  data-testid="conspect-sheet-canvas"
-                  className="w-full h-auto block pointer-events-none"
-                />
-              </div>
             </div>
           </div>
         </section>

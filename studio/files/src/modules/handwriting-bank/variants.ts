@@ -1,12 +1,14 @@
 import type { HandwritingBank, GlyphSample } from './types';
 
 export type Choices = Record<string, string>;
+export type VariantSlot = 'primary' | 'codex';
 
-const storageKey = (id: string) => `pocherk:variants:${id}`;
+export const variantStorageKey = (id: string, slot: VariantSlot = 'primary'): string =>
+  slot === 'codex' ? `pocherk:variants:codex:${id}` : `pocherk:variants:${id}`;
 
-export function loadChoices(id: string): Choices {
+export function loadChoices(id: string, slot: VariantSlot = 'primary'): Choices {
   try {
-    const parsed = JSON.parse(localStorage.getItem(storageKey(id)) || '{}');
+    const parsed = JSON.parse(localStorage.getItem(variantStorageKey(id, slot)) || '{}');
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Choices;
     }
@@ -16,9 +18,9 @@ export function loadChoices(id: string): Choices {
   return {};
 }
 
-export function saveChoices(id: string, choices: Choices): void {
+export function saveChoices(id: string, choices: Choices, slot: VariantSlot = 'primary'): void {
   try {
-    localStorage.setItem(storageKey(id), JSON.stringify(choices));
+    localStorage.setItem(variantStorageKey(id, slot), JSON.stringify(choices));
   } catch {
     // Ignore storage quota errors
   }

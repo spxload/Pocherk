@@ -49,21 +49,34 @@ export const CORE_RUSSIAN_UPPERCASE = CORE_RUSSIAN_LOWERCASE.map((ch) => ch.toUp
 export const CORE_DIGITS_AND_PUNCT = '0123456789.,:;!?()-+=/%'.split('');
 
 export function clampStyleDNA(style: HandwritingStyleDNA): HandwritingStyleDNA {
-  const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+  const clamp = (v: unknown, fallback: number, min: number, max: number) => {
+    const num = typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+    return Math.max(min, Math.min(max, num));
+  };
   return {
+    ...DEFAULT_STYLE_DNA,
     ...style,
-    slantDeg: Number(clamp(style.slantDeg, -18, 24).toFixed(2)),
-    xHeightMm: Number(clamp(style.xHeightMm, 2.2, 5.6).toFixed(2)),
-    widthScale: Number(clamp(style.widthScale, 0.72, 1.38).toFixed(3)),
-    letterSpacing: Number(clamp(style.letterSpacing, -0.18, 0.35).toFixed(3)),
-    wordSpacing: Number(clamp(style.wordSpacing, 0.45, 1.65).toFixed(3)),
-    lineHeightMultiplier: Number(clamp(style.lineHeightMultiplier, 0.8, 1.35).toFixed(3)),
-    inkDensity: Number(clamp(style.inkDensity, 0.45, 1.0).toFixed(3)),
-    strokeWeight: Number(clamp(style.strokeWeight, 0.65, 1.5).toFixed(3)),
-    baselineWaveMm: Number(clamp(style.baselineWaveMm, 0, 1.5).toFixed(2)),
-    wordTiltJitterDeg: Number(clamp(style.wordTiltJitterDeg, 0, 2.4).toFixed(2)),
-    fatigueAmount: Number(clamp(style.fatigueAmount, 0, 1).toFixed(2)),
-    mistakeRate: Number(clamp(style.mistakeRate, 0, 1).toFixed(2)),
-    cursiveJoin: Number(clamp(style.cursiveJoin, 0, 1).toFixed(2)),
+    slantDeg: Number(clamp(style.slantDeg, DEFAULT_STYLE_DNA.slantDeg, -18, 24).toFixed(2)),
+    xHeightMm: Number(clamp(style.xHeightMm, DEFAULT_STYLE_DNA.xHeightMm, 2.2, 5.6).toFixed(2)),
+    widthScale: Number(clamp(style.widthScale, DEFAULT_STYLE_DNA.widthScale, 0.72, 1.38).toFixed(3)),
+    letterSpacing: Number(clamp(style.letterSpacing, DEFAULT_STYLE_DNA.letterSpacing, -0.18, 0.35).toFixed(3)),
+    wordSpacing: Number(clamp(style.wordSpacing, DEFAULT_STYLE_DNA.wordSpacing, 0.45, 1.65).toFixed(3)),
+    lineHeightMultiplier: Number(
+      clamp(style.lineHeightMultiplier, DEFAULT_STYLE_DNA.lineHeightMultiplier, 0.8, 1.35).toFixed(3)
+    ),
+    inkDensity: Number(clamp(style.inkDensity, DEFAULT_STYLE_DNA.inkDensity, 0.45, 1.0).toFixed(3)),
+    strokeWeight: Number(clamp(style.strokeWeight, DEFAULT_STYLE_DNA.strokeWeight, 0.65, 1.5).toFixed(3)),
+    baselineWaveMm: Number(clamp(style.baselineWaveMm, DEFAULT_STYLE_DNA.baselineWaveMm, 0, 1.5).toFixed(2)),
+    wordTiltJitterDeg: Number(
+      clamp(style.wordTiltJitterDeg, DEFAULT_STYLE_DNA.wordTiltJitterDeg, 0, 2.4).toFixed(2)
+    ),
+    fatigueAmount: Number(clamp(style.fatigueAmount, DEFAULT_STYLE_DNA.fatigueAmount, 0, 1).toFixed(2)),
+    mistakeRate: Number(clamp(style.mistakeRate, DEFAULT_STYLE_DNA.mistakeRate, 0, 1).toFixed(2)),
+    cursiveJoin: Number(clamp(style.cursiveJoin, DEFAULT_STYLE_DNA.cursiveJoin, 0, 1).toFixed(2)),
+    inkColorHex:
+      typeof style.inkColorHex === 'string' && style.inkColorHex.trim()
+        ? style.inkColorHex
+        : DEFAULT_STYLE_DNA.inkColorHex,
+    fallbackFontFamily: style.fallbackFontFamily || DEFAULT_STYLE_DNA.fallbackFontFamily,
   };
 }
