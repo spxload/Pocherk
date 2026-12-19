@@ -9,6 +9,7 @@ import {
   hasHandwrittenSymbolStroke,
 } from './symbolStrokeRenderer';
 
+import { supported, place, plan, ink } from './penMotion.js';
 import { fitLoops } from './loopFit';
 import { measureEnds, penLink } from './penLinks';
 
@@ -276,6 +277,9 @@ function renderComposedLine(
     ctx.translate(wordXPx, wordBaselinePx);
     ctx.rotate((word.dynamics.tiltDeg * (options.inTableCell ? 0.55 : 1.0) * Math.PI) / 180);
 
+    const useMotion = bank.useTrajectories !== false && word.tokens.every(t => supported(t.glyph));
+    const paths: ReturnType<typeof place>[] = [];
+    const unit = targetXHeightPx / 40;
     let cursorPx = 0;
     let previousEnd: { x:number; y:number } | null = null;
 
@@ -306,25 +310,31 @@ function renderComposedLine(
         ctx.save();
         ctx.globalAlpha = charAlpha;
         const extraTilt = ((rng() - 0.5) * 1.5 * Math.PI) / 180;
-        const ends = measureEnds(spriteCanvas, token.glyph);
-        if (ends) {
-          const point = (p:{x:number; y:number}) => ({
-            x: cursorPx + lbPx + p.x * drawW / spriteCanvas.width - extraTilt * p.y * scale,
-            y: charYShift + p.y * scale + extraTilt * p.x * drawW / spriteCanvas.width,
-          });
-          if (previousEnd && /^\p{Ll}/u.test(token.text)) penLink(ctx, previousEnd, point(ends.start), targetXHeightPx,
-            style.inkColorHex, charAlpha, style.cursiveJoin);
-          previousEnd = point(ends.end);
-        } else previousEnd = null;
-        ctx.translate(cursorPx + lbPx, charYShift);
-        ctx.rotate(extraTilt);
-        // Fit tall loops into the available line spacing without changing the letter body.
         const step = (options.lineStep ?? 5) * pxPerMm;
-        const room = Math.min(1.62 * targetXHeightPx, Math.max(.85 * targetXHeightPx, step - 1.16 * targetXHeightPx));
-        const maxTop = Math.max(1.72 * targetXHeightPx, step * .83);
-        const fitted = fitLoops(spriteCanvas, spriteCanvas.height * token.glyph.baselineRatio,
-          refH, maxTop / scale, room / scale);
-        ctx.drawImage(fitted.image, 0, -fitted.baseline * scale, drawW, fitted.image.height * scale);
+        if (useMotion) {
+          paths.push(place(token.glyph, (cursorPx + lbPx) / unit, charYShift / unit,
+            drawW / spriteCanvas.width / unit, scale / unit, extraTilt, charAlpha,
+            Math.max(68.8, step * .83 / unit), Math.min(64.8, Math.max(34, step / unit - 46.4))));
+        } else {
+          const ends = measureEnds(spriteCanvas, token.glyph);
+          if (ends) {
+            const point = (p:{x:number; y:number}) => ({
+              x: cursorPx + lbPx + p.x * drawW / spriteCanvas.width - extraTilt * p.y * scale,
+              y: charYShift + p.y * scale + extraTilt * p.x * drawW / spriteCanvas.width,
+            });
+            if (previousEnd && /^\p{Ll}/u.test(token.text)) penLink(ctx, previousEnd, point(ends.start), targetXHeightPx,
+              style.inkColorHex, charAlpha, style.cursiveJoin);
+            previousEnd = point(ends.end);
+          } else previousEnd = null;
+          ctx.translate(cursorPx + lbPx, charYShift);
+          ctx.rotate(extraTilt);
+          // Fit tall loops into the available line spacing without changing the letter body.
+          const room = Math.min(1.62 * targetXHeightPx, Math.max(.85 * targetXHeightPx, step - 1.16 * targetXHeightPx));
+          const maxTop = Math.max(1.72 * targetXHeightPx, step * .83);
+          const fitted = fitLoops(spriteCanvas, spriteCanvas.height * token.glyph.baselineRatio,
+            refH, maxTop / scale, room / scale);
+          ctx.drawImage(fitted.image, 0, -fitted.baseline * scale, drawW, fitted.image.height * scale);
+        }
         ctx.restore();
 
         const isLastInWord = tIdx === word.tokens.length - 1;
@@ -408,6 +418,13 @@ function renderComposedLine(
       }
     }
 
+    if (paths.length) {
+      const route = plan(paths, style.cursiveJoin);
+      if (!ink(ctx, route, unit, style.inkColorHex)) {
+        // Bound offscreen memory for unusually long unbroken strings.
+        for (const path of paths) ink(ctx, plan([path]), unit, style.inkColorHex);
+      }
+    }
     ctx.restore();
 
     const actualEndPx = wordXPx + Math.max(cursorPx, 2);

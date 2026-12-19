@@ -152,6 +152,7 @@ export function parseBankBackup(rawJson: string): HandwritingBank {
     name: typeof candidate.name === 'string' ? candidate.name : 'Импортированный почерк',
     updatedAt: Date.now(),
     style: clampStyleDNA(candidate.style),
+    ...(candidate.useTrajectories === false ? {useTrajectories:false} : {}),
     glyphs: candidate.glyphs.filter(
       (g) => g && typeof g.text === 'string' && typeof g.alphaPngDataUrl === 'string'
     ),

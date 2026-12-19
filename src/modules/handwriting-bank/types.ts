@@ -19,6 +19,8 @@ export interface GlyphSample {
   /** Optional left/right optical kerning adjustments as fraction of x-height */
   leftBearing?: number;
   rightBearing?: number;
+  /** Optional pen strokes in quarter pixels, followed by opacity in each sample. */
+  penPaths?: [number, number, number, number][][];
   sourcePageName?: string;
   createdAt: number;
 }
@@ -71,6 +73,7 @@ export interface HandwritingBank {
   updatedAt: number;
   style: HandwritingStyleDNA;
   glyphs: GlyphSample[];
+  useTrajectories?: boolean;
   sourceSampleNames: string[];
   lastSimilarityScore?: number;
   verificationHistory: VerificationIteration[];

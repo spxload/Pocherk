@@ -536,6 +536,13 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                 Писать через клетку для длинных петель
               </label>
             )}
+            {originalBank.glyphs.some(g => g.penPaths?.length) && (
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input type="checkbox" checked={originalBank.useTrajectories !== false}
+                  onChange={e => onReplaceBank({...originalBank, useTrajectories: e.target.checked})} />
+                Писать по траекториям и подбирать соединения
+              </label>
+            )}
             <VariantPanel bank={originalBank} choices={choices} change={onChoice} />
             {/* Active handwriting bank status */}
             <div className="pt-1 border-t border-slate-200 flex items-center justify-between gap-3">
