@@ -131,6 +131,17 @@ export async function loadCodexPersonalBankTemplate(): Promise<HandwritingBank |
  * Loads the user's imported Codex JSON bank from IndexedDB if present (skipping legacy synthetic placeholder),
  * otherwise loads the built-in Diana-v4 Codex bank.
  */
+let primaryStorageWriteGen = 0;
+let codexStorageWriteGen = 0;
+
+export function shouldPersistBuiltInPrimaryTemplate(
+  startWriteGen: number,
+  currentWriteGen: number,
+  isStillCurrent?: () => boolean
+): boolean {
+  return startWriteGen === currentWriteGen && (!isStillCurrent || isStillCurrent());
+}
+
 export async function loadCodexHandwritingBank(): Promise<HandwritingBank | null> {
   try {
     const stored = await readStoredBankByKey(CODEX_BANK_KEY);
@@ -144,6 +155,7 @@ export async function loadCodexHandwritingBank(): Promise<HandwritingBank | null
 }
 
 export async function saveCodexHandwritingBank(bank: HandwritingBank): Promise<void> {
+  codexStorageWriteGen += 1;
   await writeStoredBankByKey(CODEX_BANK_KEY, bank);
 }
 
@@ -183,7 +195,10 @@ export async function loadBuiltInPersonalBankTemplate(): Promise<HandwritingBank
   return createDefaultHandwritingBank();
 }
 
-export async function loadHandwritingBank(): Promise<HandwritingBank> {
+export async function loadHandwritingBank(
+  isStillCurrent?: () => boolean
+): Promise<HandwritingBank> {
+  const startWriteGen = primaryStorageWriteGen;
   try {
     const stored = await readStoredBankByKey(ACTIVE_BANK_KEY);
 
@@ -197,8 +212,12 @@ export async function loadHandwritingBank(): Promise<HandwritingBank> {
       return stored;
     }
     const builtIn = await loadBuiltInPersonalBankTemplate();
-    if (builtIn.glyphs.length > 0) {
-      void saveHandwritingBank(builtIn);
+    if (
+      builtIn.glyphs.length > 0 &&
+      shouldPersistBuiltInPrimaryTemplate(startWriteGen, primaryStorageWriteGen, isStillCurrent)
+    ) {
+      // Only seed IndexedDB if no manual import/edit occurred while loading the template
+      await writeStoredBankByKey(ACTIVE_BANK_KEY, builtIn);
       return builtIn;
     }
     return stored ?? builtIn;
@@ -208,7 +227,12 @@ export async function loadHandwritingBank(): Promise<HandwritingBank> {
 }
 
 export async function saveHandwritingBank(bank: HandwritingBank): Promise<void> {
+  primaryStorageWriteGen += 1;
   await writeStoredBankByKey(ACTIVE_BANK_KEY, bank);
+}
+
+export function getStorageWriteGenerations(): { primary: number; codex: number } {
+  return { primary: primaryStorageWriteGen, codex: codexStorageWriteGen };
 }
 
 export function serializeBankBackup(bank: HandwritingBank): string {

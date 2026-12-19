@@ -11,6 +11,58 @@ import {
 import { fitLoops } from './loopFit';
 import { measureEnds, penLink, type InkPoint } from './penLinks';
 import { supported, place, plan, ink } from './penMotion.js';
+import { optimizeWordTrajectorySpacing } from './trajectorySpacing';
+
+export type WordRenderBranch =
+  | 'trajectories'
+  | 'png'
+  | 'procedural-symbol'
+  | 'font'
+  | 'mixed-fallback';
+
+export type TrajectoryFallbackReason =
+  | 'used-trajectories'
+  | 'engine-disabled'
+  | 'trajectories-disabled'
+  | 'empty-word'
+  | 'missing-glyph'
+  | 'missing-pen-paths'
+  | 'invalid-trajectory';
+
+export interface TokenRenderKindInfo {
+  text: string;
+  kind: MatchedToken['kind'];
+  glyphId: string | null;
+  hasPenPaths: boolean;
+  trajectorySupported: boolean;
+  fallbackKind: 'trajectory' | 'png' | 'procedural-symbol' | 'font';
+}
+
+export interface WordRenderDecision {
+  wordText: string;
+  useTrajectories: boolean;
+  reason: TrajectoryFallbackReason;
+  branch: WordRenderBranch;
+  tokens: TokenRenderKindInfo[];
+}
+
+export interface WordRenderExecutionEvent {
+  wordText: string;
+  decision: WordRenderDecision;
+  invokedInk: boolean;
+  actualTokenBranches: Array<'trajectory' | 'png' | 'procedural-symbol' | 'font'>;
+  appliedShiftsXHeight: number[];
+}
+
+export interface PageRenderBreakdown {
+  totalWords: number;
+  trajectoryWords: number;
+  pngWords: number;
+  proceduralSymbolWords: number;
+  fontWords: number;
+  mixedFallbackWords: number;
+  fallbackReasons: Partial<Record<TrajectoryFallbackReason, number>>;
+}
 
 export function shouldUseWordTrajectories(
   tokens: readonly MatchedToken[],
@@ -23,6 +75,120 @@ export function shouldUseWordTrajectories(
     tokens.length > 0 &&
     tokens.every((t) => supported(t.glyph))
   );
+}
+
+export function explainWordRenderDecision(
+  wordText: string,
+  tokens: readonly MatchedToken[],
+  bank: HandwritingBank,
+  enableCodexEngine: boolean
+): WordRenderDecision {
+  const useTrajectories = shouldUseWordTrajectories(tokens, bank, enableCodexEngine);
+
+  let reason: TrajectoryFallbackReason;
+  if (!tokens.length) {
+    reason = 'empty-word';
+  } else if (!enableCodexEngine) {
+    reason = 'engine-disabled';
+  } else if (bank.useTrajectories === false) {
+    reason = 'trajectories-disabled';
+  } else if (useTrajectories) {
+    reason = 'used-trajectories';
+  } else {
+    const firstFailed = tokens.find((t) => !supported(t.glyph));
+    if (!firstFailed || !firstFailed.glyph) {
+      reason = 'missing-glyph';
+    } else if (!firstFailed.glyph.penPaths || firstFailed.glyph.penPaths.length === 0) {
+      reason = 'missing-pen-paths';
+    } else {
+      reason = 'invalid-trajectory';
+    }
+  }
+
+  const tokenInfo: TokenRenderKindInfo[] = tokens.map((t) => {
+    const hasPenPaths = Boolean(t.glyph?.penPaths && t.glyph.penPaths.length > 0);
+    const trajectorySupported = supported(t.glyph);
+    const fallbackKind: TokenRenderKindInfo['fallbackKind'] = useTrajectories
+      ? 'trajectory'
+      : t.glyph
+        ? 'png'
+        : hasHandwrittenSymbolStroke(t.text)
+          ? 'procedural-symbol'
+          : 'font';
+    return {
+      text: t.text,
+      kind: t.kind,
+      glyphId: t.glyph?.id ?? null,
+      hasPenPaths,
+      trajectorySupported,
+      fallbackKind,
+    };
+  });
+
+  let branch: WordRenderBranch;
+  if (useTrajectories) {
+    branch = 'trajectories';
+  } else if (!tokenInfo.length) {
+    branch = 'font';
+  } else {
+    const firstKind = tokenInfo[0].fallbackKind;
+    const uniform = tokenInfo.every((item) => item.fallbackKind === firstKind);
+    branch = uniform && firstKind !== 'trajectory' ? firstKind : 'mixed-fallback';
+  }
+
+  return {
+    wordText,
+    useTrajectories,
+    reason,
+    branch,
+    tokens: tokenInfo,
+  };
+}
+
+export function summarizePageRenderBreakdown(
+  page: ComposedPage | null | undefined,
+  bank: HandwritingBank | null | undefined,
+  enableCodexEngine: boolean
+): PageRenderBreakdown {
+  const summary: PageRenderBreakdown = {
+    totalWords: 0,
+    trajectoryWords: 0,
+    pngWords: 0,
+    proceduralSymbolWords: 0,
+    fontWords: 0,
+    mixedFallbackWords: 0,
+    fallbackReasons: {},
+  };
+  if (!page || !bank) return summary;
+
+  const visitLine = (line: ComposedLine) => {
+    if (line.blockKind === 'blank') return;
+    for (const word of line.words) {
+      const dec = explainWordRenderDecision(word.text, word.tokens, bank, enableCodexEngine);
+      summary.totalWords += 1;
+      if (dec.branch === 'trajectories') summary.trajectoryWords += 1;
+      else if (dec.branch === 'png') summary.pngWords += 1;
+      else if (dec.branch === 'procedural-symbol') summary.proceduralSymbolWords += 1;
+      else if (dec.branch === 'font') summary.fontWords += 1;
+      else summary.mixedFallbackWords += 1;
+      summary.fallbackReasons[dec.reason] = (summary.fallbackReasons[dec.reason] ?? 0) + 1;
+    }
+  };
+
+  for (const line of page.lines) {
+    visitLine(line);
+  }
+  for (const table of page.tables ?? []) {
+    for (const row of table.rows) {
+      for (const cell of row.cells) {
+        for (const cellLine of cell.lines) {
+          visitLine(cellLine);
+        }
+      }
+    }
+  }
+
+  return summary;
 }
 
 export function getBankTrajectoryStats(bank: HandwritingBank | null | undefined): {
@@ -153,6 +319,7 @@ export interface RenderSheetOptions {
   forPrint: boolean;
   seed?: number;
   enableCodexEngine?: boolean;
+  onWordRendered?: (event: WordRenderExecutionEvent) => void;
 }
 
 function renderComposedLine(
@@ -169,6 +336,7 @@ function renderComposedLine(
     maxRightPx?: number;
     lineStep?: number;
     enableCodexEngine?: boolean;
+    onWordRendered?: (event: WordRenderExecutionEvent) => void;
   } = {}
 ): void {
   if (line.blockKind === 'blank') return;
@@ -326,14 +494,50 @@ function renderComposedLine(
     ctx.rotate((word.dynamics.tiltDeg * (options.inTableCell ? 0.55 : 1.0) * Math.PI) / 180);
 
     const useCodexEngine = options.enableCodexEngine !== false;
-    const useMotion = shouldUseWordTrajectories(word.tokens, bank, useCodexEngine);
+    const wordDecision = explainWordRenderDecision(word.text, word.tokens, bank, useCodexEngine);
+    const useMotion = wordDecision.useTrajectories;
     const paths: ReturnType<typeof place>[] = [];
+    const actualTokenBranches: Array<'trajectory' | 'png' | 'procedural-symbol' | 'font'> = [];
     const unit = targetXHeightPx / 40;
     let cursorPx = 0;
     let previousEnd: InkPoint | null = null;
 
+    let appliedShiftsXHeight: number[] = new Array<number>(word.tokens.length).fill(0);
+    if (useMotion && style.cursiveJoin > 0 && word.tokens.length >= 2) {
+      if (
+        Array.isArray(word.trajectoryPairShifts) &&
+        word.trajectoryPairShifts.length === word.tokens.length
+      ) {
+        appliedShiftsXHeight = word.trajectoryPairShifts;
+      } else {
+        const lineStepMm = options.lineStep ?? 5;
+        const maxExtraXHeight =
+          typeof options.maxRightPx === 'number'
+            ? Math.max(
+                0,
+                (options.maxRightPx - wordXPx - word.widthMm * pxPerMm) /
+                  Math.max(1, targetXHeightPx * line.dynamics.effectiveWidthScale)
+              )
+            : undefined;
+        appliedShiftsXHeight = optimizeWordTrajectorySpacing({
+          tokens: word.tokens,
+          bank,
+          enableCodexEngine: useCodexEngine,
+          xHeightMm: targetXHeightPx / Math.max(0.1, pxPerMm),
+          widthScale: line.dynamics.effectiveWidthScale,
+          letterSpacing: style.letterSpacing,
+          lineStepMm,
+          maxExtraXHeight,
+        }).shiftsXHeight;
+      }
+    }
+
     for (let tIdx = 0; tIdx < word.tokens.length; tIdx++) {
       const token: MatchedToken = word.tokens[tIdx];
+      if (useMotion && tIdx > 0 && appliedShiftsXHeight[tIdx] > 0) {
+        cursorPx += appliedShiftsXHeight[tIdx] * targetXHeightPx * line.dynamics.effectiveWidthScale;
+      }
+
       const charScaleJitter = 0.97 + rng() * 0.06;
       const charYShift = (rng() - 0.5) * 0.2 * pxPerMm;
       const charAlpha = Math.max(
@@ -365,6 +569,7 @@ function renderComposedLine(
 
         if (useMotion) {
           previousEnd = null;
+          actualTokenBranches.push('trajectory');
           const step = (options.lineStep ?? 5) * pxPerMm;
           paths.push(
             place(
@@ -380,6 +585,7 @@ function renderComposedLine(
             )
           );
         } else if (spriteCanvas) {
+          actualTokenBranches.push('png');
           ctx.save();
           ctx.globalAlpha = charAlpha;
 
@@ -441,6 +647,7 @@ function renderComposedLine(
         cursorPx += Math.max(targetXHeightPx * 0.2, naturalAdvPx + intraWordKernPx);
       } else if (hasHandwrittenSymbolStroke(token.text)) {
         previousEnd = null;
+        actualTokenBranches.push('procedural-symbol');
         // Procedural handwritten pen-stroke symbol (Greek, math, physics, arrows, №, §, °, etc.)
         const advPx = drawHandwrittenSymbolStroke(
           ctx,
@@ -460,6 +667,7 @@ function renderComposedLine(
         cursorPx += advPx + style.letterSpacing * targetXHeightPx * 0.25;
       } else {
         previousEnd = null;
+        actualTokenBranches.push('font');
         // Live procedural cursive fallback with organic per-character variation & ink grain
         const fontPx = targetXHeightPx * 1.62 * charScaleJitter;
         const weight =
@@ -518,7 +726,9 @@ function renderComposedLine(
       }
     }
 
+    let invokedInk = false;
     if (paths.length) {
+      invokedInk = true;
       const route = plan(paths, style.cursiveJoin);
       if (!ink(ctx, route, unit, style.inkColorHex)) {
         // Bound offscreen memory for unusually long unbroken strings
@@ -526,6 +736,16 @@ function renderComposedLine(
           ink(ctx, plan([path], 0), unit, style.inkColorHex);
         }
       }
+    }
+
+    if (options.onWordRendered) {
+      options.onWordRendered({
+        wordText: word.text,
+        decision: wordDecision,
+        invokedInk,
+        actualTokenBranches,
+        appliedShiftsXHeight,
+      });
     }
 
     ctx.restore();
@@ -609,7 +829,8 @@ function renderHandwrittenTable(
   pxPerMm: number,
   baseFontFamily: string,
   rng: () => number,
-  enableCodexEngine = true
+  enableCodexEngine = true,
+  onWordRendered?: (event: WordRenderExecutionEvent) => void
 ): void {
   const style = bank.style;
   const leftPx = table.leftXMm * pxPerMm;
@@ -707,6 +928,7 @@ function renderHandwrittenTable(
           maxRightPx: cellMaxRightPx,
           lineStep: 4.6,
           enableCodexEngine,
+          onWordRendered,
         });
       }
       ctx.restore();
@@ -721,7 +943,7 @@ export async function renderComposedPageToCanvas(
   paper: PaperCalibration,
   options: RenderSheetOptions
 ): Promise<void> {
-  const { pxPerMm, forPrint, seed = 2026, enableCodexEngine = true } = options;
+  const { pxPerMm, forPrint, seed = 2026, enableCodexEngine = true, onWordRendered } = options;
   const outGeo = getOutputSheetGeometry(paper);
   const widthPx = Math.round(outGeo.sheetWidthMm * pxPerMm);
   const heightPx = Math.round(outGeo.sheetHeightMm * pxPerMm);
@@ -774,6 +996,7 @@ export async function renderComposedPageToCanvas(
     renderComposedLine(ctx, line, page, bank, pxPerMm, baseFontFamily, rng, {
       lineStep: paper.lineStepMm * style.lineHeightMultiplier,
       enableCodexEngine,
+      onWordRendered,
     });
   }
 
@@ -787,7 +1010,8 @@ export async function renderComposedPageToCanvas(
       pxPerMm,
       baseFontFamily,
       rng,
-      enableCodexEngine
+      enableCodexEngine,
+      onWordRendered
     );
   }
 

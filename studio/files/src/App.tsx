@@ -2,10 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PenTool, Sparkles, Sliders, Printer } from 'lucide-react';
 import type { ParsedDocument } from './types/print';
 import type { HandwritingBank, HandwritingStyleDNA } from './modules/handwriting-bank/types';
-import {
-  clampStyleDNA,
-  createDefaultHandwritingBank,
-} from './modules/handwriting-bank/defaultProfile';
+import { createDefaultHandwritingBank } from './modules/handwriting-bank/defaultProfile';
 import {
   loadCodexHandwritingBank,
   loadHandwritingBank,
@@ -19,9 +16,14 @@ import {
   type Choices,
 } from './modules/handwriting-bank/variants';
 import {
+  applyAsyncBankLoadForSlot,
+  applyReplaceBankForSlot,
+  applyUpdateStyleForSlot,
+  getBankSlotForCompareMode,
   resolveCompareSlot,
-  shouldApplyCodexAsyncLoad,
-  type CodexSlotStatus,
+  shouldApplySlotAsyncLoad,
+  type BankSlot,
+  type BankSlotsState,
   type CompareEngineMode,
 } from './modules/handwriting-bank/compareSlot';
 import {
@@ -60,10 +62,16 @@ export default function App() {
       return SAMPLE_CONSPECT_TEXT;
     }
   });
-  const [bank, setBank] = useState<HandwritingBank>(() => createDefaultHandwritingBank());
-  const [codexBank, setCodexBank] = useState<HandwritingBank | null>(null);
-  const [codexStatus, setCodexStatus] = useState<CodexSlotStatus>('idle');
-  const codexLoadGenRef = useRef(0);
+  const [bankSlots, setBankSlots] = useState<BankSlotsState>(() => ({
+    primaryBank: createDefaultHandwritingBank(),
+    primaryGen: 0,
+    codexBank: null,
+    codexStatus: 'idle',
+    codexGen: 0,
+  }));
+  const bankSlotsRef = useRef<BankSlotsState>(bankSlots);
+  bankSlotsRef.current = bankSlots;
+
   const [compareMode, setCompareMode] = useState<CompareEngineMode>(() => {
     try {
       const saved = localStorage.getItem('pocherk:compare-mode');
@@ -87,32 +95,40 @@ export default function App() {
   // Load persisted Codex JSON bank (or built-in C bank) when 'codex-only' is entered,
   // guarded by generation counter so a late async response never overwrites a manual import.
   useEffect(() => {
-    if (compareMode !== 'codex-only' || codexStatus !== 'idle') return;
-    const gen = ++codexLoadGenRef.current;
-    setCodexStatus('loading');
+    if (compareMode !== 'codex-only' || bankSlots.codexStatus !== 'idle') return;
+    const requestGen = bankSlotsRef.current.codexGen + 1;
+    setBankSlots((prev) => {
+      if (prev.codexStatus !== 'idle') return prev;
+      const next: BankSlotsState = {
+        ...prev,
+        codexStatus: 'loading',
+        codexGen: requestGen,
+      };
+      bankSlotsRef.current = next;
+      return next;
+    });
     void loadCodexHandwritingBank()
       .then((loaded) => {
-        if (!shouldApplyCodexAsyncLoad(gen, codexLoadGenRef.current)) return;
-        if (loaded && loaded.glyphs.length > 0) {
-          setCodexBank(loaded);
-          setCodexStatus('ready');
-        } else {
-          setCodexBank(null);
-          setCodexStatus('unavailable');
-        }
+        setBankSlots((prev) => {
+          const next = applyAsyncBankLoadForSlot(prev, 'codex', requestGen, loaded);
+          bankSlotsRef.current = next;
+          return next;
+        });
       })
       .catch(() => {
-        if (!shouldApplyCodexAsyncLoad(gen, codexLoadGenRef.current)) return;
-        setCodexBank(null);
-        setCodexStatus('unavailable');
+        setBankSlots((prev) => {
+          const next = applyAsyncBankLoadForSlot(prev, 'codex', requestGen, null);
+          bankSlotsRef.current = next;
+          return next;
+        });
       });
-  }, [compareMode, codexStatus]);
+  }, [compareMode, bankSlots.codexStatus]);
 
   const compareSlot = resolveCompareSlot({
     compareMode,
-    primaryBank: bank,
-    codexBank,
-    codexStatus,
+    primaryBank: bankSlots.primaryBank,
+    codexBank: bankSlots.codexBank,
+    codexStatus: bankSlots.codexStatus,
   });
   const activeSourceBank = compareSlot.activeBank;
   const enableCodexEngine = compareSlot.enableCodexEngine;
@@ -145,10 +161,18 @@ export default function App() {
   const [incomingDuplexDoc, setIncomingDuplexDoc] = useState<ParsedDocument | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  // Load persisted IndexedDB handwriting bank on mount (never overwrite an already-imported bank)
+  // Load persisted IndexedDB primary handwriting bank on mount;
+  // generation guard prevents late built-in template load from overwriting manual imports (in state OR IndexedDB).
   useEffect(() => {
-    void loadHandwritingBank().then((loaded) => {
-      setBank((current) => (current.glyphs.length ? current : loaded));
+    const requestGen = bankSlotsRef.current.primaryGen;
+    const isStillCurrent = () =>
+      shouldApplySlotAsyncLoad(requestGen, bankSlotsRef.current.primaryGen);
+    void loadHandwritingBank(isStillCurrent).then((loaded) => {
+      setBankSlots((prev) => {
+        const next = applyAsyncBankLoadForSlot(prev, 'primary', requestGen, loaded);
+        bankSlotsRef.current = next;
+        return next;
+      });
     });
   }, []);
 
@@ -170,50 +194,61 @@ export default function App() {
     }
   };
 
-  const handleReplaceBank = useCallback(
-    (next: HandwritingBank) => {
-      if (compareMode === 'codex-only') {
-        // Invalidate any in-flight async load so a late response never overwrites manual import
-        codexLoadGenRef.current += 1;
-        setCodexBank(next);
-        setCodexStatus('ready');
-        void saveCodexHandwritingBank(next);
-        return;
+  const commitReplaceBankForSlot = useCallback((targetSlot: BankSlot, nextBank: HandwritingBank) => {
+    const outcome = applyReplaceBankForSlot(bankSlotsRef.current, targetSlot, nextBank);
+    bankSlotsRef.current = outcome.state;
+    setBankSlots(outcome.state);
+    if (outcome.persistedSlot === 'codex' && outcome.persistedBank) {
+      void saveCodexHandwritingBank(outcome.persistedBank);
+    } else if (outcome.persistedSlot === 'primary' && outcome.persistedBank) {
+      void saveHandwritingBank(outcome.persistedBank);
+    }
+  }, []);
+
+  const commitUpdateStyleForSlot = useCallback(
+    (targetSlot: BankSlot, patch: Partial<HandwritingStyleDNA>) => {
+      const outcome = applyUpdateStyleForSlot(bankSlotsRef.current, targetSlot, patch);
+      bankSlotsRef.current = outcome.state;
+      setBankSlots(outcome.state);
+      if (outcome.persistedSlot === 'codex' && outcome.persistedBank) {
+        void saveCodexHandwritingBank(outcome.persistedBank);
+      } else if (outcome.persistedSlot === 'primary' && outcome.persistedBank) {
+        void saveHandwritingBank(outcome.persistedBank);
       }
-      setBank(next);
-      void saveHandwritingBank(next);
     },
-    [compareMode]
+    []
   );
 
-  const handleUpdateStyle = useCallback(
-    (patch: Partial<HandwritingStyleDNA>) => {
-      if (compareMode === 'codex-only') {
-        setCodexBank((prev) => {
-          if (!prev) return prev;
-          const next: HandwritingBank = {
-            ...prev,
-            updatedAt: Date.now(),
-            style: clampStyleDNA({ ...prev.style, ...patch }),
-            ...(prev.useTrajectories === false ? { useTrajectories: false } : {}),
-          };
-          void saveCodexHandwritingBank(next);
-          return next;
-        });
-        return;
-      }
-      setBank((prev) => {
-        const next: HandwritingBank = {
-          ...prev,
-          updatedAt: Date.now(),
-          style: clampStyleDNA({ ...prev.style, ...patch }),
-          ...(prev.useTrajectories === false ? { useTrajectories: false } : {}),
-        };
-        void saveHandwritingBank(next);
-        return next;
-      });
+  // ConspectWorkspace writes to an explicit pre-locked slot (never derived after an async gap)
+  const handleReplaceConspectBank = useCallback(
+    (next: HandwritingBank, explicitSlot?: BankSlot) => {
+      const targetSlot = explicitSlot ?? getBankSlotForCompareMode(compareMode);
+      commitReplaceBankForSlot(targetSlot, next);
     },
-    [compareMode]
+    [compareMode, commitReplaceBankForSlot]
+  );
+
+  const handleUpdateConspectStyle = useCallback(
+    (patch: Partial<HandwritingStyleDNA>, explicitSlot?: BankSlot) => {
+      const targetSlot = explicitSlot ?? getBankSlotForCompareMode(compareMode);
+      commitUpdateStyleForSlot(targetSlot, patch);
+    },
+    [compareMode, commitUpdateStyleForSlot]
+  );
+
+  // Cloner ("Мой почерк") and Calibration ("Бумага и тест") are ALWAYS bound to the primary slot (A/B)
+  const handleReplacePrimaryBank = useCallback(
+    (next: HandwritingBank) => {
+      commitReplaceBankForSlot('primary', next);
+    },
+    [commitReplaceBankForSlot]
+  );
+
+  const handleSelectPrimaryInkHex = useCallback(
+    (inkColorHex: string) => {
+      commitUpdateStyleForSlot('primary', { inkColorHex });
+    },
+    [commitUpdateStyleForSlot]
   );
 
   const handleChangePaper = useCallback((next: PaperCalibration) => {
@@ -235,7 +270,9 @@ export default function App() {
     }
     setIsExportingPdf(true);
     try {
-      const composed = composeHandwrittenDocument(text, writingBank, paper, seed);
+      const composed = composeHandwrittenDocument(text, writingBank, paper, seed, {
+        enableCodexEngine,
+      });
       const bytes = await exportHandwrittenPagesToPdfBytes(
         composed.pages,
         writingBank,
@@ -280,7 +317,9 @@ export default function App() {
     }
     setIsExportingPdf(true);
     try {
-      const composed = composeHandwrittenDocument(text, writingBank, paper, seed);
+      const composed = composeHandwrittenDocument(text, writingBank, paper, seed, {
+        enableCodexEngine,
+      });
       const firstLine = text
         .split('\n')
         .map((l) => l.replace(/^[#@\s]+/, '').trim())
@@ -415,10 +454,10 @@ export default function App() {
             codexStatus={compareSlot.codexStatus}
             choices={choices}
             onChoice={handleChangeChoices}
-            onReplaceBank={handleReplaceBank}
+            onReplaceBank={handleReplaceConspectBank}
             compareMode={compareMode}
             onChangeCompareMode={handleChangeCompareMode}
-            onUpdateStyle={handleUpdateStyle}
+            onUpdateStyle={handleUpdateConspectStyle}
             paper={paper}
             onChangePaper={handleChangePaper}
             seed={seed}
@@ -432,8 +471,9 @@ export default function App() {
 
         {activeTab === 'cloner' && (
           <HandwritingClonerView
-            bank={bank}
-            onReplaceBank={handleReplaceBank}
+            bank={bankSlots.primaryBank}
+            compareMode={compareMode}
+            onReplaceBank={handleReplacePrimaryBank}
             onGoToConspect={() => setActiveTab('conspect')}
             onGoToCalibration={() => setActiveTab('calibration')}
           />
@@ -443,8 +483,9 @@ export default function App() {
           <PaperCalibrationView
             paper={paper}
             onChangePaper={handleChangePaper}
-            bank={bank}
-            onSelectInkHex={(hex) => handleUpdateStyle({ inkColorHex: hex })}
+            bank={bankSlots.primaryBank}
+            compareMode={compareMode}
+            onSelectInkHex={handleSelectPrimaryInkHex}
           />
         )}
 

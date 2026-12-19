@@ -317,3 +317,165 @@ test('zero cursiveJoin, digits, punctuation, and mixed scripts produce no trajec
     );
   }
 });
+
+test('explains rendering branch for "юла" across full trajectories, missing letter, corrupted trajectory, adjacent symbol, fixed variants, and ligatures', async () => {
+  const {
+    explainWordRenderDecision,
+    summarizePageRenderBreakdown,
+  } = await import('./sheetRenderer');
+  const { applyChoices } = await import('../handwriting-bank/variants');
+
+  const env = createMockCanvasEnv();
+  const origDocument = globalThis.document;
+  const origImage = globalThis.Image;
+
+  class MockImage {
+    naturalWidth = 40;
+    naturalHeight = 56;
+    src = '';
+    async decode() {}
+  }
+
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      createElement: (tag: string) => (tag === 'canvas' ? env.makeCanvas() : {}),
+    },
+  });
+  Object.defineProperty(globalThis, 'Image', {
+    configurable: true,
+    value: MockImage,
+  });
+
+  try {
+    const paper = getPaperPreset('a5-blank');
+    const gYu = makeTrajectoryGlyph('g-yu', 'ю', true);
+    const gL = makeTrajectoryGlyph('g-l', 'л', true);
+    const gA = makeTrajectoryGlyph('g-a', 'а', true);
+
+    const runSingleWord = async (text: string, bank: HandwritingBank, enableCodexEngine = true) => {
+      const doc = composeHandwrittenDocument(text, bank, paper, 2026, { enableCodexEngine });
+      const events: import('./sheetRenderer').WordRenderExecutionEvent[] = [];
+      const target = env.makeCanvas();
+      await renderComposedPageToCanvas(
+        target as unknown as HTMLCanvasElement,
+        doc.pages[0],
+        bank,
+        paper,
+        {
+          pxPerMm: 3,
+          forPrint: true,
+          seed: 2026,
+          enableCodexEngine,
+          onWordRendered: (ev) => events.push(ev),
+        }
+      );
+      return {
+        doc,
+        events,
+        breakdown: summarizePageRenderBreakdown(doc.pages[0], bank, enableCodexEngine),
+      };
+    };
+
+    // 1. Complete valid trajectories for "юла": MUST call ink() and NEVER fall back to PNG/font
+    const fullBank = makeBank('yula-full', [gYu, gL, gA]);
+    const fullRes = await runSingleWord('юла', fullBank, true);
+    assert.equal(fullRes.events.length, 1);
+    assert.deepEqual(
+      fullRes.events[0].decision.tokens.map((t) => t.text),
+      ['ю', 'л', 'а']
+    );
+    assert.equal(fullRes.events[0].decision.reason, 'used-trajectories');
+    assert.equal(fullRes.events[0].decision.branch, 'trajectories');
+    assert.equal(fullRes.events[0].invokedInk, true);
+    assert.deepEqual(fullRes.events[0].actualTokenBranches, [
+      'trajectory',
+      'trajectory',
+      'trajectory',
+    ]);
+    assert.equal(fullRes.breakdown.trajectoryWords, 1);
+    assert.equal(fullRes.breakdown.pngWords, 0);
+
+    // 2. Missing letter ('л' absent): falls back with reason 'missing-glyph' distinguishing PNG vs font
+    const missingBank = makeBank('yula-missing-l', [gYu, gA]);
+    const missingRes = await runSingleWord('юла', missingBank, true);
+    assert.equal(missingRes.events[0].decision.reason, 'missing-glyph');
+    assert.equal(missingRes.events[0].decision.branch, 'mixed-fallback');
+    assert.equal(missingRes.events[0].invokedInk, false);
+    assert.deepEqual(missingRes.events[0].actualTokenBranches, ['png', 'font', 'png']);
+    assert.equal(missingRes.breakdown.mixedFallbackWords, 1);
+    assert.equal(missingRes.breakdown.trajectoryWords, 0);
+
+    // 3. Corrupted trajectory on 'л' (valid PNG): entire word falls back to PNG with reason 'invalid-trajectory'
+    const brokenL: GlyphSample = { ...gL, id: 'g-l-bad', penPaths: [[[NaN, 148, 8, 225]]] };
+    const brokenBank = makeBank('yula-broken-l', [gYu, brokenL, gA]);
+    const brokenRes = await runSingleWord('юла', brokenBank, true);
+    assert.equal(brokenRes.events[0].decision.reason, 'invalid-trajectory');
+    assert.equal(brokenRes.events[0].decision.branch, 'png');
+    assert.equal(brokenRes.events[0].invokedInk, false);
+    assert.deepEqual(brokenRes.events[0].actualTokenBranches, ['png', 'png', 'png']);
+    assert.equal(brokenRes.breakdown.pngWords, 1);
+
+    // 4. Unsupported procedural symbol adjacent ("юла№"): distinguishes PNG + procedural-symbol
+    const symRes = await runSingleWord('юла№', fullBank, true);
+    assert.equal(symRes.events[0].decision.reason, 'missing-glyph');
+    assert.equal(symRes.events[0].decision.branch, 'mixed-fallback');
+    assert.equal(symRes.events[0].invokedInk, false);
+    assert.deepEqual(symRes.events[0].actualTokenBranches, [
+      'png',
+      'png',
+      'png',
+      'procedural-symbol',
+    ]);
+
+    // 5. Fixed variant choice & ligatures are reflected in the rendering decision
+    const gLPngOnly = makeTrajectoryGlyph('g-l-png', 'л', false);
+    const variantBank = makeBank('yula-variants', [gYu, gL, gLPngOnly, gA]);
+    const forcedPngL = applyChoices(variantBank, { л: 'g-l-png' });
+    const forcedPngRes = await runSingleWord('юла', forcedPngL, true);
+    assert.equal(forcedPngRes.events[0].decision.reason, 'missing-pen-paths');
+    assert.equal(forcedPngRes.events[0].invokedInk, false);
+    assert.deepEqual(
+      forcedPngRes.events[0].decision.tokens.map((t) => t.glyphId),
+      ['g-yu', 'g-l-png', 'g-a']
+    );
+
+    const ligYulTraj: GlyphSample = {
+      ...makeTrajectoryGlyph('lig-yul-traj', 'юл', true),
+      kind: 'ligature',
+    };
+    const ligBank = makeBank('yula-lig', [ligYulTraj, gYu, gL, gA]);
+    const ligRes = await runSingleWord('юла', ligBank, true);
+    assert.deepEqual(
+      ligRes.events[0].decision.tokens.map((t) => t.text),
+      ['юл', 'а']
+    );
+    assert.equal(ligRes.events[0].decision.reason, 'used-trajectories');
+    assert.equal(ligRes.events[0].invokedInk, true);
+
+    // Direct check of pure procedural-symbol vs pure font word decisions
+    const procDec = explainWordRenderDecision(
+      '№',
+      [{ text: '№', glyph: null, kind: 'char', position: 'any' }],
+      fullBank,
+      true
+    );
+    assert.equal(procDec.branch, 'procedural-symbol');
+    const fontDec = explainWordRenderDecision(
+      'Z',
+      [{ text: 'Z', glyph: null, kind: 'char', position: 'any' }],
+      fullBank,
+      true
+    );
+    assert.equal(fontDec.branch, 'font');
+  } finally {
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: origDocument,
+    });
+    Object.defineProperty(globalThis, 'Image', {
+      configurable: true,
+      value: origImage,
+    });
+  }
+});

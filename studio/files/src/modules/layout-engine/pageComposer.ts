@@ -21,6 +21,8 @@ import {
   type WordHandDynamics,
 } from './handPhysics';
 
+import { optimizeWordTrajectorySpacing } from '../ink-renderer/trajectorySpacing';
+
 export interface PlacedWord {
   text: string;
   style: InlineSpanStyle;
@@ -31,6 +33,8 @@ export interface PlacedWord {
   isSyntheticStrike?: boolean;
   /** True when directly attached to previous word without whitespace (e.g. H + _2 + O) */
   attachedToPrev?: boolean;
+  /** Optional per-token extra trajectory spacing in xHeight units (index 0 is always 0) */
+  trajectoryPairShifts?: number[];
 }
 
 export interface ComposedLine {
@@ -134,6 +138,16 @@ export function estimateTokenWidthMm(
   return Math.max(0.8, (sum * xHeightMm + spacingExtra) * widthScale);
 }
 
+function getWordSizeFactor(spanStyle: InlineSpanStyle, blockKind: BlockKind): number {
+  return blockKind === 'heading1'
+    ? 1.18
+    : blockKind === 'heading2'
+      ? 1.08
+      : spanStyle === 'sup' || spanStyle === 'sub'
+        ? 0.68
+        : 1.0;
+}
+
 function estimateWordWidthMm(
   tokens: MatchedToken[],
   xHeightMm: number,
@@ -142,14 +156,7 @@ function estimateWordWidthMm(
   spanStyle: InlineSpanStyle,
   blockKind: BlockKind
 ): number {
-  const sizeFactor =
-    blockKind === 'heading1'
-      ? 1.18
-      : blockKind === 'heading2'
-        ? 1.08
-        : spanStyle === 'sup' || spanStyle === 'sub'
-          ? 0.68
-          : 1.0;
+  const sizeFactor = getWordSizeFactor(spanStyle, blockKind);
 
   let width = 0;
   for (let i = 0; i < tokens.length; i++) {
@@ -159,6 +166,75 @@ function estimateWordWidthMm(
     }
   }
   return width;
+}
+
+function measureWordWithTrajectorySpacing(params: {
+  tokens: MatchedToken[];
+  bank: HandwritingBank;
+  enableCodexEngine: boolean;
+  xHeightMm: number;
+  widthScale: number;
+  letterSpacing: number;
+  lineStepMm: number;
+  spanStyle: InlineSpanStyle;
+  blockKind: BlockKind;
+  maxWidthBudgetMm?: number;
+}): { widthMm: number; trajectoryPairShifts?: number[] } {
+  const {
+    tokens,
+    bank,
+    enableCodexEngine,
+    xHeightMm,
+    widthScale,
+    letterSpacing,
+    lineStepMm,
+    spanStyle,
+    blockKind,
+    maxWidthBudgetMm,
+  } = params;
+
+  const baseWidthMm = estimateWordWidthMm(
+    tokens,
+    xHeightMm,
+    widthScale,
+    letterSpacing,
+    spanStyle,
+    blockKind
+  );
+  if (
+    !enableCodexEngine ||
+    bank.useTrajectories === false ||
+    bank.style.cursiveJoin <= 0 ||
+    tokens.length < 2
+  ) {
+    return { widthMm: baseWidthMm };
+  }
+
+  const effectiveXHeightMm = xHeightMm * getWordSizeFactor(spanStyle, blockKind);
+  const unitMm = Math.max(0.5, effectiveXHeightMm * widthScale);
+  const maxExtraXHeight =
+    typeof maxWidthBudgetMm === 'number' && Number.isFinite(maxWidthBudgetMm)
+      ? Math.max(0, (maxWidthBudgetMm - baseWidthMm) / unitMm)
+      : undefined;
+
+  const spacing = optimizeWordTrajectorySpacing({
+    tokens,
+    bank,
+    enableCodexEngine,
+    xHeightMm: effectiveXHeightMm,
+    widthScale,
+    letterSpacing,
+    lineStepMm,
+    maxExtraXHeight,
+  });
+
+  if (spacing.totalExtraXHeight <= 0) {
+    return { widthMm: baseWidthMm };
+  }
+  return {
+    widthMm: baseWidthMm + spacing.totalExtraXHeight * unitMm,
+    trajectoryPairShifts: spacing.shiftsXHeight,
+  };
 }
 
 export function getPageSideGeometry(pageNumber: number, paper: PaperCalibration) {
@@ -270,12 +346,18 @@ function computeTableColumnWidths(rows: TableRowData[], totalWidthMm: number): n
   return widths.map((w) => (w / adjustedSum) * totalWidthMm);
 }
 
+export interface ComposeDocumentOptions {
+  enableCodexEngine?: boolean;
+}
+
 export function composeHandwrittenDocument(
   rawText: string,
   bank: HandwritingBank,
   paper: PaperCalibration,
-  seed = 2026
+  seed = 2026,
+  options: ComposeDocumentOptions = {}
 ): ComposeResult {
+  const enableCodexEngine = options.enableCodexEngine !== false;
   const blocks = parseConspectText(rawText);
   const index = buildGlyphIndex(bank.glyphs);
   const rng = createSeededRandom(seed);
@@ -383,15 +465,20 @@ export function composeHandwrittenDocument(
         }
 
         const matchedTokens = matchWordToGlyphs(next.text, index, lastUsedIdByKey, rng);
-        const wordW = estimateWordWidthMm(
-          matchedTokens,
-          cellXHeight,
-          lineDyn.effectiveWidthScale,
-          style.letterSpacing,
-          next.style,
-          cellBlockKind
-        );
         const remMm = startX + availW - cursorX;
+        const measuredCell = measureWordWithTrajectorySpacing({
+          tokens: matchedTokens,
+          bank,
+          enableCodexEngine,
+          xHeightMm: cellXHeight,
+          widthScale: lineDyn.effectiveWidthScale,
+          letterSpacing: style.letterSpacing,
+          lineStepMm: 4.6,
+          spanStyle: next.style,
+          blockKind: cellBlockKind,
+          maxWidthBudgetMm: !placedWords.length ? remMm : undefined,
+        });
+        const wordW = measuredCell.widthMm;
 
         if (!placedWords.length && wordW > remMm && wrapOversizedAtom(queue, wordW, remMm)) {
           continue;
@@ -402,14 +489,17 @@ export function composeHandwrittenDocument(
               next.text,
               (candidate) => {
                 const ct = matchWordToGlyphs(candidate, index, new Map(lastUsedIdByKey), () => 0.5);
-                return estimateWordWidthMm(
-                  ct,
-                  cellXHeight,
-                  lineDyn.effectiveWidthScale,
-                  style.letterSpacing,
-                  next.style,
-                  cellBlockKind
-                );
+                return measureWordWithTrajectorySpacing({
+                  tokens: ct,
+                  bank,
+                  enableCodexEngine,
+                  xHeightMm: cellXHeight,
+                  widthScale: lineDyn.effectiveWidthScale,
+                  letterSpacing: style.letterSpacing,
+                  lineStepMm: 4.6,
+                  spanStyle: next.style,
+                  blockKind: cellBlockKind,
+                }).widthMm;
               },
               remMm
             );
@@ -451,6 +541,9 @@ export function composeHandwrittenDocument(
           tokens: matchedTokens,
           dynamics: wordDyn,
           attachedToPrev: next.attachedToPrev && placedWords.length > 0,
+          ...(measuredCell.trajectoryPairShifts
+            ? { trajectoryPairShifts: measuredCell.trajectoryPairShifts }
+            : {}),
         });
         cursorX += wordW;
       }
@@ -695,16 +788,21 @@ export function composeHandwrittenDocument(
         }
 
         const matchedTokens = matchWordToGlyphs(next.text, index, lastUsedIdByKey, rng);
-        const wordWidthMm = estimateWordWidthMm(
-          matchedTokens,
-          style.xHeightMm,
-          lineDyn.effectiveWidthScale,
-          style.letterSpacing,
-          next.style,
-          block.kind
-        );
-
         const remainingMm = lineStartMm + availableWidthMm - cursorX;
+        const measuredLine = measureWordWithTrajectorySpacing({
+          tokens: matchedTokens,
+          bank,
+          enableCodexEngine,
+          xHeightMm: style.xHeightMm,
+          widthScale: lineDyn.effectiveWidthScale,
+          letterSpacing: style.letterSpacing,
+          lineStepMm,
+          spanStyle: next.style,
+          blockKind: block.kind,
+          maxWidthBudgetMm: !placedWords.length ? remainingMm : undefined,
+        });
+        const wordWidthMm = measuredLine.widthMm;
+
         if (
           !placedWords.length &&
           wordWidthMm > remainingMm &&
@@ -724,14 +822,17 @@ export function composeHandwrittenDocument(
                   new Map(lastUsedIdByKey),
                   () => 0.5
                 );
-                return estimateWordWidthMm(
-                  candidateTokens,
-                  style.xHeightMm,
-                  lineDyn.effectiveWidthScale,
-                  style.letterSpacing,
-                  next.style,
-                  block.kind
-                );
+                return measureWordWithTrajectorySpacing({
+                  tokens: candidateTokens,
+                  bank,
+                  enableCodexEngine,
+                  xHeightMm: style.xHeightMm,
+                  widthScale: lineDyn.effectiveWidthScale,
+                  letterSpacing: style.letterSpacing,
+                  lineStepMm,
+                  spanStyle: next.style,
+                  blockKind: block.kind,
+                }).widthMm;
               },
               remainingMm
             );
@@ -764,14 +865,18 @@ export function composeHandwrittenDocument(
             lastUsedIdByKey,
             rng
           );
-          const slipWidth = estimateWordWidthMm(
-            slipTokens,
-            style.xHeightMm,
-            lineDyn.effectiveWidthScale,
-            style.letterSpacing,
-            'strike',
-            block.kind
-          );
+          const slipMeasured = measureWordWithTrajectorySpacing({
+            tokens: slipTokens,
+            bank,
+            enableCodexEngine,
+            xHeightMm: style.xHeightMm,
+            widthScale: lineDyn.effectiveWidthScale,
+            letterSpacing: style.letterSpacing,
+            lineStepMm,
+            spanStyle: 'strike',
+            blockKind: block.kind,
+          });
+          const slipWidth = slipMeasured.widthMm;
           placedWords.push({
             text: wordDyn.crossedOutPrefix,
             style: 'strike',
@@ -780,6 +885,9 @@ export function composeHandwrittenDocument(
             tokens: slipTokens,
             dynamics: { ...wordDyn, crossedOutPrefix: undefined },
             isSyntheticStrike: true,
+            ...(slipMeasured.trajectoryPairShifts
+              ? { trajectoryPairShifts: slipMeasured.trajectoryPairShifts }
+              : {}),
           });
           cursorX += slipWidth + style.xHeightMm * 0.95;
         }
@@ -806,6 +914,9 @@ export function composeHandwrittenDocument(
           tokens: matchedTokens,
           dynamics: wordDyn,
           attachedToPrev: next.attachedToPrev && placedWords.length > 0,
+          ...(measuredLine.trajectoryPairShifts
+            ? { trajectoryPairShifts: measuredLine.trajectoryPairShifts }
+            : {}),
         });
         cursorX += wordWidthMm;
       }

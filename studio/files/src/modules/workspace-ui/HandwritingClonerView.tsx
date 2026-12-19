@@ -32,8 +32,11 @@ import {
   generateDemoHandwrittenPhotoDataUrl,
 } from '../glyph-extractor/sampleHandwritingSheet';
 
+import type { CompareEngineMode } from '../handwriting-bank/compareSlot';
+
 interface HandwritingClonerViewProps {
   bank: HandwritingBank;
+  compareMode?: CompareEngineMode;
   onReplaceBank: (next: HandwritingBank) => void;
   onGoToConspect: () => void;
   onGoToCalibration: () => void;
@@ -41,12 +44,14 @@ interface HandwritingClonerViewProps {
 
 export const HandwritingClonerView: React.FC<HandwritingClonerViewProps> = ({
   bank,
+  compareMode,
   onReplaceBank,
   onGoToConspect,
   onGoToCalibration,
 }) => {
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
+  const mutationGenRef = useRef(0);
 
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [selectedPreviews, setSelectedPreviews] = useState<string[]>([]);
@@ -91,6 +96,7 @@ export const HandwritingClonerView: React.FC<HandwritingClonerViewProps> = ({
     setIsRunning(true);
     setErrorMsg(null);
 
+    const opGen = ++mutationGenRef.current;
     try {
       let workingBank = bank;
       let latestResult: AutoCloneResult | null = null;
@@ -117,7 +123,7 @@ export const HandwritingClonerView: React.FC<HandwritingClonerViewProps> = ({
         latestResult = result;
       }
 
-      if (latestResult) {
+      if (latestResult && opGen === mutationGenRef.current) {
         onReplaceBank(workingBank);
         setLastResult(latestResult);
       }
@@ -133,6 +139,7 @@ export const HandwritingClonerView: React.FC<HandwritingClonerViewProps> = ({
   const handleRunDemoSample = async () => {
     setIsRunning(true);
     setErrorMsg(null);
+    const opGen = ++mutationGenRef.current;
     try {
       setProgress({
         stage: 'preparing',
@@ -150,8 +157,10 @@ export const HandwritingClonerView: React.FC<HandwritingClonerViewProps> = ({
           onProgress: setProgress,
         }
       );
-      onReplaceBank(result.updatedBank);
-      setLastResult(result);
+      if (opGen === mutationGenRef.current) {
+        onReplaceBank(result.updatedBank);
+        setLastResult(result);
+      }
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Ошибка при запуске демонстрационного клонирования.'
@@ -173,11 +182,14 @@ export const HandwritingClonerView: React.FC<HandwritingClonerViewProps> = ({
   };
 
   const handleImportBackup = async (file: File) => {
+    const opGen = ++mutationGenRef.current;
     try {
       const text = await file.text();
       const imported = parseBankBackup(text);
-      onReplaceBank(imported);
-      setErrorMsg(null);
+      if (opGen === mutationGenRef.current) {
+        onReplaceBank(imported);
+        setErrorMsg(null);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Ошибка импорта файла почерка.');
     }
@@ -346,6 +358,15 @@ export const HandwritingClonerView: React.FC<HandwritingClonerViewProps> = ({
           <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-col justify-between space-y-5">
             <div className="space-y-1">
               <h2 className="text-base font-bold text-slate-900">Покрытие банка почерка</h2>
+              <p
+                className="text-xs font-medium text-slate-700"
+                data-testid="cloner-target-bank"
+              >
+                Изменяется основной банк A/B: «{bank.name}»
+                {compareMode === 'codex-only'
+                  ? ' · отдельный банк C не затрагивается (управляется в «Конспекте»)'
+                  : ''}
+              </p>
               <p className="text-xs text-slate-500">
                 Хранится локально в IndexedDB — мгновенно и без лимита на сотни вырезанных форм.
               </p>
@@ -428,7 +449,9 @@ export const HandwritingClonerView: React.FC<HandwritingClonerViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    const opGen = ++mutationGenRef.current;
                     void loadBuiltInPersonalBankTemplate().then((tpl) => {
+                      if (opGen !== mutationGenRef.current) return;
                       onReplaceBank(tpl.glyphs.length > 0 ? tpl : createDefaultHandwritingBank());
                       setLastResult(null);
                     });

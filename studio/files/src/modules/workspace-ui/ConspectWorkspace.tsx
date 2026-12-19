@@ -16,7 +16,12 @@ import {
 import type { HandwritingBank, HandwritingStyleDNA } from '../handwriting-bank/types';
 import { isLegacySyntheticBank, parseBankBackup } from '../handwriting-bank/storage';
 import type { Choices } from '../handwriting-bank/variants';
-import type { CodexSlotStatus, CompareEngineMode } from '../handwriting-bank/compareSlot';
+import {
+  getBankSlotForCompareMode,
+  type BankSlot,
+  type CodexSlotStatus,
+  type CompareEngineMode,
+} from '../handwriting-bank/compareSlot';
 import { VariantPanel } from './VariantPanel';
 import {
   PAPER_PRESETS,
@@ -35,6 +40,7 @@ import { INK_SHADE_PRESETS } from '../ink-renderer/inkPalette';
 import {
   getBankTrajectoryStats,
   renderComposedPageToCanvas,
+  summarizePageRenderBreakdown,
 } from '../ink-renderer/sheetRenderer';
 
 const QUICK_SYMBOLS = [
@@ -77,10 +83,10 @@ interface ConspectWorkspaceProps {
   codexStatus: CodexSlotStatus;
   choices: Choices;
   onChoice: (next: Choices) => void;
-  onReplaceBank: (bank: HandwritingBank) => void;
+  onReplaceBank: (bank: HandwritingBank, explicitSlot?: BankSlot) => void;
   compareMode: CompareEngineMode;
   onChangeCompareMode: (next: CompareEngineMode) => void;
-  onUpdateStyle: (patch: Partial<HandwritingStyleDNA>) => void;
+  onUpdateStyle: (patch: Partial<HandwritingStyleDNA>, explicitSlot?: BankSlot) => void;
   paper: PaperCalibration;
   onChangePaper: (next: PaperCalibration) => void;
   seed: number;
@@ -127,8 +133,11 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
   const [importError, setImportError] = useState<string | null>(null);
 
   const composed = useMemo(
-    () => (bank ? composeHandwrittenDocument(text, bank, paper, seed) : null),
-    [text, bank, paper, seed]
+    () =>
+      bank
+        ? composeHandwrittenDocument(text, bank, paper, seed, { enableCodexEngine })
+        : null,
+    [text, bank, paper, seed, enableCodexEngine]
   );
 
   const pageCount = composed?.pages.length ?? 0;
@@ -201,6 +210,8 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
     setImportNotice(null);
     const lowerName = file.name.toLowerCase();
 
+    const targetSlot = getBankSlotForCompareMode(compareMode);
+
     try {
       if (lowerName.endsWith('.json')) {
         const next = parseBankBackup(await file.text());
@@ -215,7 +226,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
         ) {
           throw new Error('Проверьте файл банка и размеры образцов PNG.');
         }
-        onReplaceBank(next);
+        onReplaceBank(next, targetSlot);
         setImportNotice(`Выбран почерк «${next.name}» (${next.glyphs.length} форм).`);
         return;
       }
@@ -324,6 +335,10 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
     compareMode === 'codex-only' && Boolean(originalBank) && isLegacySyntheticBank(originalBank);
   const isCodexSlotEmpty = compareMode === 'codex-only' && !bank;
   const trajectoryStats = useMemo(() => getBankTrajectoryStats(originalBank), [originalBank]);
+  const pageRenderBreakdown = useMemo(
+    () => summarizePageRenderBreakdown(currentPage, bank, enableCodexEngine),
+    [currentPage, bank, enableCodexEngine]
+  );
   const trajectoriesEnabled =
     enableCodexEngine && trajectoryStats.available && originalBank?.useTrajectories !== false;
   const slotModeLabel =
@@ -332,17 +347,53 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
       : compareMode === 'merged'
         ? 'B · Основной банк + движок'
         : 'C · Отдельный банк Codex';
-  const renderMethodLabel = !bank
-    ? codexStatus === 'loading'
-      ? 'Загрузка отдельного банка C…'
-      : 'Банк C не загружен'
-    : !enableCodexEngine
-      ? 'Отрисовка: PNG-спрайты (движок выключен)'
-      : trajectoriesEnabled
-        ? 'Отрисовка: траектории пера (где есть данные) + PNG'
-        : trajectoryStats.available
-          ? 'Отрисовка: PNG + связки (траектории отключены)'
-          : 'Отрисовка: PNG + связки (в банке только PNG)';
+  const bankCapabilitiesLabel = trajectoryStats.available
+    ? `Банк: траектории есть (${trajectoryStats.supportedCount}/${trajectoryStats.totalCount})`
+    : 'Банк: только PNG (траекторий нет)';
+  const pageRenderSummaryLabel = useMemo(() => {
+    if (!bank) {
+      return codexStatus === 'loading' ? 'Загрузка отдельного банка C…' : 'Банк C не загружен';
+    }
+    if (pageRenderBreakdown.totalWords === 0) {
+      return !enableCodexEngine
+        ? 'Страница пуста (движок выключен)'
+        : trajectoriesEnabled
+          ? 'Страница пуста (траектории активны)'
+          : 'Страница пуста (PNG-режим)';
+    }
+    const parts: string[] = [];
+    if (pageRenderBreakdown.trajectoryWords > 0) {
+      parts.push(`траектории ${pageRenderBreakdown.trajectoryWords}/${pageRenderBreakdown.totalWords}`);
+    }
+    if (pageRenderBreakdown.pngWords > 0) {
+      parts.push(
+        `${enableCodexEngine ? 'PNG+связки' : 'PNG'} ${pageRenderBreakdown.pngWords}`
+      );
+    }
+    if (pageRenderBreakdown.proceduralSymbolWords > 0) {
+      parts.push(`символы ${pageRenderBreakdown.proceduralSymbolWords}`);
+    }
+    if (pageRenderBreakdown.fontWords > 0) {
+      parts.push(`шрифт ${pageRenderBreakdown.fontWords}`);
+    }
+    if (pageRenderBreakdown.mixedFallbackWords > 0) {
+      parts.push(`смеш. резерв ${pageRenderBreakdown.mixedFallbackWords}`);
+    }
+    const modeNote = !enableCodexEngine
+      ? ' · движок выключен'
+      : trajectoryStats.available && originalBank?.useTrajectories === false
+        ? ' · траектории отключены'
+        : '';
+    return `На странице: ${parts.join(', ')}${modeNote}`;
+  }, [
+    bank,
+    codexStatus,
+    enableCodexEngine,
+    originalBank?.useTrajectories,
+    pageRenderBreakdown,
+    trajectoriesEnabled,
+    trajectoryStats.available,
+  ]);
 
   return (
     <div className="flex-1 min-h-0 w-full max-w-full flex flex-col overflow-hidden">
@@ -584,12 +635,10 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                   </p>
                   {bank && (
                     <div className="text-[11px] text-slate-600 mt-1 space-y-0.5" data-testid="bank-trajectory-status">
-                      <p>
-                        {trajectoryStats.available
-                          ? `Траектории в банке: доступны (${trajectoryStats.supportedCount}/${trajectoryStats.totalCount})`
-                          : 'Траектории в банке: нет (только PNG)'}
+                      <p data-testid="bank-trajectory-capabilities">{bankCapabilitiesLabel}</p>
+                      <p className="text-slate-500" data-testid="page-render-summary">
+                        {pageRenderSummaryLabel}
                       </p>
-                      <p className="text-slate-500">{renderMethodLabel}</p>
                     </div>
                   )}
                 </div>
@@ -643,10 +692,13 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                     checked={originalBank.useTrajectories !== false}
                     disabled={!enableCodexEngine}
                     onChange={(e) =>
-                      onReplaceBank({
-                        ...originalBank,
-                        useTrajectories: e.target.checked,
-                      })
+                      onReplaceBank(
+                        {
+                          ...originalBank,
+                          useTrajectories: e.target.checked,
+                        },
+                        getBankSlotForCompareMode(compareMode)
+                      )
                     }
                     className="accent-blue-700 disabled:opacity-50"
                   />

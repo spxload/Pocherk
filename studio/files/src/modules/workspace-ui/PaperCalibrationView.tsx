@@ -23,10 +23,13 @@ import { exportCalibrationSheetToPdfBytes } from '../ink-renderer/handwritingPdf
 import { buildMissingCharsNaturalLines } from '../glyph-extractor/missingCharsSheet';
 import { createPdfArtifact, triggerPdfAnchorDownload } from '../../utils/pdfExporter';
 
+import type { CompareEngineMode } from '../handwriting-bank/compareSlot';
+
 interface PaperCalibrationViewProps {
   paper: PaperCalibration;
   onChangePaper: (next: PaperCalibration) => void;
   bank: HandwritingBank;
+  compareMode?: CompareEngineMode;
   onSelectInkHex: (hex: string) => void;
 }
 
@@ -34,6 +37,7 @@ export const PaperCalibrationView: React.FC<PaperCalibrationViewProps> = ({
   paper,
   onChangePaper,
   bank,
+  compareMode,
   onSelectInkHex,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -428,8 +432,19 @@ export const PaperCalibrationView: React.FC<PaperCalibrationViewProps> = ({
 
           {/* Inkjet Ballpoint Shade Picker */}
           <div className="border-t border-slate-200 pt-4 space-y-2.5">
-            <div className="text-xs font-bold text-slate-900">
-              Выбранный оттенок пасты (B1–K2)
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold text-slate-900">
+                Выбранный оттенок пасты (B1–K2)
+              </div>
+              <p
+                className="text-[11px] text-slate-600"
+                data-testid="calibration-target-bank"
+              >
+                Изменяется основной банк A/B: «{bank.name}»
+                {compareMode === 'codex-only'
+                  ? ' · отдельный банк C настраивается в «Конспекте»'
+                  : ''}
+              </p>
             </div>
             <div className="grid grid-cols-2 gap-1.5">
               {INK_SHADE_PRESETS.map((shade) => {
