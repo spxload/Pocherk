@@ -12,7 +12,7 @@ import { fitLoops } from './loopFit';
 import { measureEnds, penLink, type InkPoint } from './penLinks';
 import { supported, place, plan, ink } from './penMotion.js';
 import {
-  computePlacedWordRightExtentMm,
+  computePlacedWordInkBoundsMm,
   placeTrajectoryWord,
   type TrajectoryTokenPlacement,
 } from './trajectorySpacing';
@@ -62,10 +62,22 @@ export interface WordRenderExecutionEvent {
   wordOriginXMm?: number;
   /** Exact cursor advance end X in mm */
   cursorEndXMm?: number;
-  /** Exact physical rightmost ink X in mm (including pen radius & tilt) measured BEFORE canvas clipping */
+  /** Exact physical leftmost ink X in mm (including pen radius, tilt & strike) measured BEFORE canvas clipping */
+  renderedInkLeftMm?: number;
+  /** Exact physical rightmost ink X in mm (including pen radius, tilt & strike) measured BEFORE canvas clipping */
   renderedInkRightMm?: number;
+  /** Exact physical bottommost ink offset below word baseline in mm measured BEFORE canvas clipping */
+  renderedInkBottomMm?: number;
+  /** Applied belowU passed to penMotion.place */
+  appliedBelowU?: number;
+  /** Hard physical left boundary in mm for this line/cell */
+  hardLeftMm?: number;
+  /** Hard physical right boundary in mm for this line/cell */
+  hardRightMm?: number;
   /** Effective line/cell right boundary in mm */
   maxRightMm?: number;
+  /** Distinguishes exact trajectory outer-ink guarantee from estimated fallback */
+  boundaryGuarantee?: 'trajectory-exact' | 'fallback-estimated';
 }
 
 export interface PageRenderBreakdown {
@@ -382,6 +394,8 @@ function renderComposedLine(
   options: {
     inTableCell?: boolean;
     isTableHeader?: boolean;
+    hardLeftMm?: number;
+    hardRightMm?: number;
     maxRightPx?: number;
     lineStep?: number;
     enableCodexEngine?: boolean;
@@ -492,12 +506,35 @@ function renderComposedLine(
           : 0;
 
     const plannedXPx = word.xMm * pxPerMm;
-    const wordXPx =
+    const effectiveHardLeftMm = options.hardLeftMm ?? line.hardLeftMm ?? page.leftMarginMm;
+    const effectiveHardRightMm =
+      options.hardRightMm ??
+      line.hardRightMm ??
+      (typeof options.maxRightPx === 'number'
+        ? options.maxRightPx / pxPerMm
+        : line.maxRightMm ?? page.widthMm - page.rightMarginMm);
+    let wordXPx =
       prevWordEndPx < 0
         ? plannedXPx
         : word.attachedToPrev
           ? prevWordEndPx + 0.15 * pxPerMm
           : Math.max(plannedXPx, prevWordEndPx + minWordGapPx);
+
+    // If a preceding PNG/font fallback word rendered wider than estimated and pushed this
+    // trajectory word past hardRightMm, tighten the inter-word gap down to >= 0.35 mm so
+    // the words never collide while preserving the hard right physical margin.
+    if (
+      prevWordEndPx >= 0 &&
+      !word.attachedToPrev &&
+      wordXPx > plannedXPx &&
+      word.boundaryGuarantee === 'trajectory-exact' &&
+      typeof word.inkRightExtentMm === 'number' &&
+      wordXPx / pxPerMm + word.inkRightExtentMm > effectiveHardRightMm + 1e-6
+    ) {
+      const targetMaxXPx = (effectiveHardRightMm - word.inkRightExtentMm) * pxPerMm;
+      const minSafeXPx = Math.max(plannedXPx, prevWordEndPx + 0.35 * pxPerMm);
+      wordXPx = Math.max(minSafeXPx, Math.min(wordXPx, targetMaxXPx));
+    }
 
     const slopeDeltaPx = (wordXPx - line.leftXMm * pxPerMm) * Math.sin(lineSlopeRad);
     const wordBaselinePx =
@@ -551,7 +588,10 @@ function renderComposedLine(
     const unit = targetXHeightPx / 40;
     let cursorPx = 0;
     let previousEnd: InkPoint | null = null;
+    let renderedInkLeftMm: number | undefined;
     let renderedInkRightMm: number | undefined;
+    let renderedInkBottomMm: number | undefined;
+    let appliedBelowU: number | undefined;
 
     // Strictly honor the finalized layout plan (including all-zero plans when budget forbade shifts).
     // For legacy ComposedPage objects lacking trajectoryPairShifts, stay safely at zero shifts
@@ -600,15 +640,17 @@ function renderComposedLine(
         lineStepMm: options.lineStep ?? 5,
         wordScale: word.dynamics.scaleJitter,
         tokenPlans: effectiveTokenPlans,
+        belowU: word.trajectoryBelowU,
       });
 
       paths = placedGeom.placed;
       cursorPx = placedGeom.cursorAdvanceMm * pxPerMm;
+      appliedBelowU = placedGeom.belowU;
 
       if (paths.length) {
         invokedInk = true;
         const route = plan(paths, style.cursiveJoin);
-        const inkRightOffsetMm = computePlacedWordRightExtentMm(
+        const inkBoundsMm = computePlacedWordInkBoundsMm(
           paths,
           placedGeom.cursorEndU,
           placedGeom.effectiveXHeightMm,
@@ -616,10 +658,12 @@ function renderComposedLine(
           {
             exactTiltDeg: wordTiltDeg,
             scaleMultiplier: 1.0,
-            route: route as NonNullable<Parameters<typeof computePlacedWordRightExtentMm>[4]>['route'],
+            route: route as NonNullable<Parameters<typeof computePlacedWordInkBoundsMm>[4]>['route'],
           }
         );
-        renderedInkRightMm = wordXPx / pxPerMm + inkRightOffsetMm;
+        renderedInkLeftMm = wordXPx / pxPerMm + inkBoundsMm.leftMm;
+        renderedInkRightMm = wordXPx / pxPerMm + inkBoundsMm.rightMm;
+        renderedInkBottomMm = inkBoundsMm.bottomMm;
 
         if (!ink(ctx, route, unit, style.inkColorHex)) {
           // Bound offscreen memory for unusually long unbroken strings
@@ -809,6 +853,10 @@ function renderComposedLine(
     }
 
     const actualEndPx = wordXPx + Math.max(cursorPx, 0.25 * pxPerMm);
+    const strikeLeftMm = word.style === 'strike' ? wordXPx / pxPerMm - 0.55 : Infinity;
+    const strikeRightMm = word.style === 'strike' ? actualEndPx / pxPerMm + 0.65 : -Infinity;
+    const reportedLeftMm = Math.min(renderedInkLeftMm ?? wordXPx / pxPerMm, strikeLeftMm);
+    const reportedRightMm = Math.max(renderedInkRightMm ?? actualEndPx / pxPerMm, strikeRightMm);
 
     if (options.onWordRendered) {
       options.onWordRendered({
@@ -820,11 +868,17 @@ function renderComposedLine(
         appliedGlyphIds: word.tokens.map((t) => t.glyph?.id ?? null),
         wordOriginXMm: wordXPx / pxPerMm,
         cursorEndXMm: actualEndPx / pxPerMm,
-        renderedInkRightMm: renderedInkRightMm ?? actualEndPx / pxPerMm,
+        renderedInkLeftMm: reportedLeftMm,
+        renderedInkRightMm: reportedRightMm,
+        renderedInkBottomMm,
+        appliedBelowU,
+        hardLeftMm: effectiveHardLeftMm,
+        hardRightMm: effectiveHardRightMm,
         maxRightMm:
           typeof options.maxRightPx === 'number'
             ? options.maxRightPx / pxPerMm
             : line.maxRightMm,
+        boundaryGuarantee: useMotion ? 'trajectory-exact' : 'fallback-estimated',
       });
     }
 
@@ -988,7 +1042,6 @@ function renderHandwrittenTable(
   // 3. Render handwritten text inside every cell
   for (const row of table.rows) {
     for (const cell of row.cells) {
-      const cellMaxRightPx = (cell.xMm + cell.widthMm - 1.0) * pxPerMm;
       ctx.save();
       // Soft clip strictly inside column box + small margin so long unbreakable formulas never spill across dividers
       ctx.beginPath();
@@ -1005,6 +1058,9 @@ function renderHandwrittenTable(
         renderComposedLine(ctx, cellLine, page, bank, pxPerMm, baseFontFamily, rng, {
           inTableCell: true,
           isTableHeader: row.isHeader,
+          hardLeftMm: cellLine.hardLeftMm ?? cell.xMm + Math.min(1.0, cell.widthMm * 0.15),
+          hardRightMm:
+            cellLine.hardRightMm ?? cell.xMm + cell.widthMm - Math.min(1.0, cell.widthMm * 0.15),
           maxRightPx: lineMaxRightPx,
           lineStep: 4.6,
           enableCodexEngine,
@@ -1075,6 +1131,8 @@ export async function renderComposedPageToCanvas(
   for (const line of page.lines) {
     const lineMaxRightMm = line.maxRightMm ?? page.widthMm - page.rightMarginMm;
     renderComposedLine(ctx, line, page, bank, pxPerMm, baseFontFamily, rng, {
+      hardLeftMm: line.hardLeftMm ?? page.leftMarginMm,
+      hardRightMm: line.hardRightMm ?? page.widthMm - page.rightMarginMm,
       maxRightPx: lineMaxRightMm * pxPerMm,
       lineStep: paper.lineStepMm * style.lineHeightMultiplier,
       enableCodexEngine,

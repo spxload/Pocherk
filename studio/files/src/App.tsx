@@ -264,12 +264,22 @@ export default function App() {
     }, 3500);
   };
 
+  const [pendingOverflowExport, setPendingOverflowExport] = useState<{
+    target: 'pdf' | 'duplex';
+    pages: number[];
+    count: number;
+  } | null>(null);
+
+  useEffect(() => {
+    setPendingOverflowExport(null);
+  }, [text, paper, writingBank, seed, compareMode, choices]);
+
   const lockedChars = React.useMemo(
     () => getLockedChars(writingBank, choices),
     [writingBank, choices]
   );
 
-  const handleExportConspectPdf = async () => {
+  const handleExportConspectPdf = async (allowOverflow = false) => {
     if (!writingBank) {
       showNotice('Банк C ещё не загружен — импортируйте JSON или переключитесь на A/B.');
       return;
@@ -280,6 +290,21 @@ export default function App() {
         enableCodexEngine,
         lockedChars,
       });
+      const overflowDiags = composed.diagnostics.filter(
+        (d) => d.code === 'indivisible-char-overflow'
+      );
+      if (overflowDiags.length > 0 && !allowOverflow) {
+        const affectedPages = [...new Set(overflowDiags.map((d) => d.pageNumber))].sort(
+          (a, b) => a - b
+        );
+        setPendingOverflowExport({
+          target: 'pdf',
+          pages: affectedPages,
+          count: overflowDiags.length,
+        });
+        return;
+      }
+      setPendingOverflowExport(null);
       const bytes = await exportHandwrittenPagesToPdfBytes(
         composed.pages,
         writingBank,
@@ -317,7 +342,7 @@ export default function App() {
     }
   };
 
-  const handleSendConspectToDuplex = async () => {
+  const handleSendConspectToDuplex = async (allowOverflow = false) => {
     if (!writingBank) {
       showNotice('Банк C ещё не загружен — импортируйте JSON или переключитесь на A/B.');
       return;
@@ -328,6 +353,21 @@ export default function App() {
         enableCodexEngine,
         lockedChars,
       });
+      const overflowDiags = composed.diagnostics.filter(
+        (d) => d.code === 'indivisible-char-overflow'
+      );
+      if (overflowDiags.length > 0 && !allowOverflow) {
+        const affectedPages = [...new Set(overflowDiags.map((d) => d.pageNumber))].sort(
+          (a, b) => a - b
+        );
+        setPendingOverflowExport({
+          target: 'duplex',
+          pages: affectedPages,
+          count: overflowDiags.length,
+        });
+        return;
+      }
+      setPendingOverflowExport(null);
       const firstLine = text
         .split('\n')
         .map((l) => l.replace(/^[#@\s]+/, '').trim())
@@ -440,6 +480,40 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {/* Overflow export guard banner (never silently exports clipped indivisible characters) */}
+      {pendingOverflowExport && (
+        <div
+          role="alert"
+          data-testid="overflow-export-guard"
+          className="bg-red-700 text-white text-xs font-medium px-4 py-2 flex flex-wrap items-center justify-center gap-3 shrink-0"
+        >
+          <span>
+            Неделимый символ шире границы ({pendingOverflowExport.count}, стр.{' '}
+            {pendingOverflowExport.pages.join(', ')}). Экспорт с риском обрезки приостановлен.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                pendingOverflowExport.target === 'pdf'
+                  ? void handleExportConspectPdf(true)
+                  : void handleSendConspectToDuplex(true)
+              }
+              className="px-2.5 py-1 rounded-md bg-white text-red-800 font-semibold hover:bg-red-50 cursor-pointer"
+            >
+              Экспортировать всё равно
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingOverflowExport(null)}
+              className="px-2.5 py-1 rounded-md border border-white/40 text-white hover:bg-white/10 cursor-pointer"
+            >
+              Отмена
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Subtle transient feedback bar */}
       {toastMsg && (

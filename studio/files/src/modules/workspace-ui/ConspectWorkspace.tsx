@@ -706,6 +706,45 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                   </div>
                 )}
 
+              {bank && composed && composed.diagnostics.length > 0 && (() => {
+                const overflowDiags = composed.diagnostics.filter(
+                  (d) => d.code === 'indivisible-char-overflow'
+                );
+                const loopDiags = composed.diagnostics.filter(
+                  (d) => d.code === 'interline-loop-conflict'
+                );
+                const overflowPages = [...new Set(overflowDiags.map((d) => d.pageNumber))].sort(
+                  (a, b) => a - b
+                );
+                const loopPages = [...new Set(loopDiags.map((d) => d.pageNumber))].sort(
+                  (a, b) => a - b
+                );
+                return (
+                  <div
+                    role="status"
+                    data-testid="layout-diagnostics-warning"
+                    className={`rounded-lg border px-2.5 py-2 text-[11px] space-y-1 ${
+                      overflowDiags.length > 0
+                        ? 'bg-red-50 border-red-200 text-red-900'
+                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                    }`}
+                  >
+                    {overflowDiags.length > 0 && (
+                      <p data-testid="overflow-diagnostic-text" className="font-semibold">
+                        Неделимый символ шире границы ({overflowDiags.length}, стр.{' '}
+                        {overflowPages.join(', ')}): уменьшите размер букв или расширьте поля.
+                      </p>
+                    )}
+                    {loopDiags.length > 0 && (
+                      <p data-testid="loop-conflict-diagnostic-text">
+                        Межстрочные касания нижних петель ({loopDiags.length}, стр.{' '}
+                        {loopPages.join(', ')}): форма сохранена без сжатия.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+
               {originalBank && trajectoryStats.available && (
                 <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
                   <input
