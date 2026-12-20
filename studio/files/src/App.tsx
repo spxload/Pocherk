@@ -263,6 +263,14 @@ export default function App() {
     }, 3500);
   };
 
+  const lockedChars = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const [ch, id] of Object.entries(choices)) {
+      if (id) set.add(ch);
+    }
+    return set;
+  }, [choices]);
+
   const handleExportConspectPdf = async () => {
     if (!writingBank) {
       showNotice('Банк C ещё не загружен — импортируйте JSON или переключитесь на A/B.');
@@ -272,6 +280,7 @@ export default function App() {
     try {
       const composed = composeHandwrittenDocument(text, writingBank, paper, seed, {
         enableCodexEngine,
+        lockedChars,
       });
       const bytes = await exportHandwrittenPagesToPdfBytes(
         composed.pages,
@@ -319,6 +328,7 @@ export default function App() {
     try {
       const composed = composeHandwrittenDocument(text, writingBank, paper, seed, {
         enableCodexEngine,
+        lockedChars,
       });
       const firstLine = text
         .split('\n')

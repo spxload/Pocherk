@@ -11,7 +11,6 @@ import {
 import { fitLoops } from './loopFit';
 import { measureEnds, penLink, type InkPoint } from './penLinks';
 import { supported, place, plan, ink } from './penMotion.js';
-import { optimizeWordTrajectorySpacing } from './trajectorySpacing';
 
 export type WordRenderBranch =
   | 'trajectories'
@@ -145,12 +144,8 @@ export function explainWordRenderDecision(
   };
 }
 
-export function summarizePageRenderBreakdown(
-  page: ComposedPage | null | undefined,
-  bank: HandwritingBank | null | undefined,
-  enableCodexEngine: boolean
-): PageRenderBreakdown {
-  const summary: PageRenderBreakdown = {
+export function createEmptyPageRenderBreakdown(): PageRenderBreakdown {
+  return {
     totalWords: 0,
     trajectoryWords: 0,
     pngWords: 0,
@@ -159,6 +154,44 @@ export function summarizePageRenderBreakdown(
     mixedFallbackWords: 0,
     fallbackReasons: {},
   };
+}
+
+export function classifyActualTokenBranches(
+  actualTokenBranches: readonly ('trajectory' | 'png' | 'procedural-symbol' | 'font')[]
+): WordRenderBranch {
+  if (!actualTokenBranches.length) return 'font';
+  const first = actualTokenBranches[0];
+  const uniform = actualTokenBranches.every((b) => b === first);
+  if (!uniform) return 'mixed-fallback';
+  if (first === 'trajectory') return 'trajectories';
+  return first;
+}
+
+/**
+ * Accumulates ONLY numeric counts from an actual rendered word event based on actualTokenBranches
+ * (never retains word text or user content).
+ */
+export function accumulateWordRenderEvent(
+  summary: PageRenderBreakdown,
+  event: WordRenderExecutionEvent
+): void {
+  const actualBranch = classifyActualTokenBranches(event.actualTokenBranches);
+  summary.totalWords += 1;
+  if (actualBranch === 'trajectories') summary.trajectoryWords += 1;
+  else if (actualBranch === 'png') summary.pngWords += 1;
+  else if (actualBranch === 'procedural-symbol') summary.proceduralSymbolWords += 1;
+  else if (actualBranch === 'font') summary.fontWords += 1;
+  else summary.mixedFallbackWords += 1;
+  summary.fallbackReasons[event.decision.reason] =
+    (summary.fallbackReasons[event.decision.reason] ?? 0) + 1;
+}
+
+export function summarizePageRenderBreakdown(
+  page: ComposedPage | null | undefined,
+  bank: HandwritingBank | null | undefined,
+  enableCodexEngine: boolean
+): PageRenderBreakdown {
+  const summary = createEmptyPageRenderBreakdown();
   if (!page || !bank) return summary;
 
   const visitLine = (line: ComposedLine) => {
@@ -502,34 +535,18 @@ function renderComposedLine(
     let cursorPx = 0;
     let previousEnd: InkPoint | null = null;
 
+    // Strictly honor the finalized layout plan (including all-zero plans when budget forbade shifts).
+    // For legacy ComposedPage objects lacking trajectoryPairShifts, stay safely at zero shifts
+    // instead of running unconstrained optimization that could cross the right margin.
     let appliedShiftsXHeight: number[] = new Array<number>(word.tokens.length).fill(0);
-    if (useMotion && style.cursiveJoin > 0 && word.tokens.length >= 2) {
-      if (
-        Array.isArray(word.trajectoryPairShifts) &&
-        word.trajectoryPairShifts.length === word.tokens.length
-      ) {
-        appliedShiftsXHeight = word.trajectoryPairShifts;
-      } else {
-        const lineStepMm = options.lineStep ?? 5;
-        const maxExtraXHeight =
-          typeof options.maxRightPx === 'number'
-            ? Math.max(
-                0,
-                (options.maxRightPx - wordXPx - word.widthMm * pxPerMm) /
-                  Math.max(1, targetXHeightPx * line.dynamics.effectiveWidthScale)
-              )
-            : undefined;
-        appliedShiftsXHeight = optimizeWordTrajectorySpacing({
-          tokens: word.tokens,
-          bank,
-          enableCodexEngine: useCodexEngine,
-          xHeightMm: targetXHeightPx / Math.max(0.1, pxPerMm),
-          widthScale: line.dynamics.effectiveWidthScale,
-          letterSpacing: style.letterSpacing,
-          lineStepMm,
-          maxExtraXHeight,
-        }).shiftsXHeight;
-      }
+    if (
+      useMotion &&
+      style.cursiveJoin > 0 &&
+      word.tokens.length >= 2 &&
+      Array.isArray(word.trajectoryPairShifts) &&
+      word.trajectoryPairShifts.length === word.tokens.length
+    ) {
+      appliedShiftsXHeight = word.trajectoryPairShifts;
     }
 
     for (let tIdx = 0; tIdx < word.tokens.length; tIdx++) {
@@ -993,7 +1010,9 @@ export async function renderComposedPageToCanvas(
 
   // 3. Render handwritten text lines
   for (const line of page.lines) {
+    const lineMaxRightMm = line.maxRightMm ?? page.widthMm - page.rightMarginMm;
     renderComposedLine(ctx, line, page, bank, pxPerMm, baseFontFamily, rng, {
+      maxRightPx: lineMaxRightMm * pxPerMm,
       lineStep: paper.lineStepMm * style.lineHeightMultiplier,
       enableCodexEngine,
       onWordRendered,

@@ -479,3 +479,211 @@ test('explains rendering branch for "юла" across full trajectories, missing l
     });
   }
 });
+
+test('render honors finalized zero-array plans, handles legacy pages safely, matches screen vs print plans, and counts completed-frame actualTokenBranches including tables and corrupted PNGs', async () => {
+  const {
+    accumulateWordRenderEvent,
+    createEmptyPageRenderBreakdown,
+    summarizePageRenderBreakdown,
+  } = await import('./sheetRenderer');
+
+  const env = createMockCanvasEnv();
+  const origDocument = globalThis.document;
+  const origImage = globalThis.Image;
+
+  const CORRUPT_PNG = 'data:image/png;base64,BAD!';
+
+  class SelectiveMockImage {
+    naturalWidth = 40;
+    naturalHeight = 56;
+    src = '';
+    async decode() {
+      if (this.src === CORRUPT_PNG) {
+        throw new Error('Failed to decode corrupted PNG');
+      }
+    }
+  }
+
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      createElement: (tag: string) => (tag === 'canvas' ? env.makeCanvas() : {}),
+    },
+  });
+  Object.defineProperty(globalThis, 'Image', {
+    configurable: true,
+    value: SelectiveMockImage,
+  });
+
+  try {
+    const paper = getPaperPreset('a5-grid-real');
+    const gYu = makeTrajectoryGlyph('t04-yu', 'ю', true);
+    const gL = makeTrajectoryGlyph('t04-l', 'л', true);
+    const gA = makeTrajectoryGlyph('t04-a', 'а', true);
+    const fullBank = makeBank('t04-screen-print', [gYu, gL, gA]);
+
+    // 1. Finalized zero-array plan is respected verbatim; legacy word without trajectoryPairShifts stays safely at zeros
+    const composed = composeHandwrittenDocument('юла', fullBank, paper, 2026, {
+      enableCodexEngine: true,
+    });
+    const placedWord = composed.pages[0].lines[0].words[0];
+    assert.ok(
+      Array.isArray(placedWord.trajectoryPairShifts) &&
+        placedWord.trajectoryPairShifts.length === placedWord.tokens.length,
+      'composeHandwrittenDocument must persist trajectoryPairShifts'
+    );
+
+    // Force an explicit zero-array plan (as when tight width budget forbade expansion)
+    placedWord.trajectoryPairShifts = [0, 0, 0];
+    const zeroEvents: import('./sheetRenderer').WordRenderExecutionEvent[] = [];
+    await renderComposedPageToCanvas(
+      env.makeCanvas() as unknown as HTMLCanvasElement,
+      composed.pages[0],
+      fullBank,
+      paper,
+      {
+        pxPerMm: 5.2,
+        forPrint: false,
+        seed: 2026,
+        enableCodexEngine: true,
+        onWordRendered: (ev) => zeroEvents.push(ev),
+      }
+    );
+    assert.deepEqual(zeroEvents[0].appliedShiftsXHeight, [0, 0, 0]);
+
+    // Legacy page object without trajectoryPairShifts MUST stay safely at zeros (never re-optimize unbounded)
+    const legacyPage = structuredClone(composed.pages[0]);
+    delete legacyPage.lines[0].words[0].trajectoryPairShifts;
+    const legacyEvents: import('./sheetRenderer').WordRenderExecutionEvent[] = [];
+    await renderComposedPageToCanvas(
+      env.makeCanvas() as unknown as HTMLCanvasElement,
+      legacyPage,
+      fullBank,
+      paper,
+      {
+        pxPerMm: 5.2,
+        forPrint: false,
+        seed: 2026,
+        enableCodexEngine: true,
+        onWordRendered: (ev) => legacyEvents.push(ev),
+      }
+    );
+    assert.deepEqual(legacyEvents[0].appliedShiftsXHeight, [0, 0, 0]);
+
+    // 2. Screen preview vs PDF print parity for the exact same seed
+    const docParity = composeHandwrittenDocument(
+      'юла\n\n| Поле | Слово |\n| --- | --- |\n| юла | юла |\n',
+      fullBank,
+      paper,
+      777,
+      { enableCodexEngine: true }
+    );
+    const screenEvents: import('./sheetRenderer').WordRenderExecutionEvent[] = [];
+    const printEvents: import('./sheetRenderer').WordRenderExecutionEvent[] = [];
+    await renderComposedPageToCanvas(
+      env.makeCanvas() as unknown as HTMLCanvasElement,
+      docParity.pages[0],
+      fullBank,
+      paper,
+      {
+        pxPerMm: 5.2,
+        forPrint: false,
+        seed: 777,
+        enableCodexEngine: true,
+        onWordRendered: (ev) => screenEvents.push(ev),
+      }
+    );
+    await renderComposedPageToCanvas(
+      env.makeCanvas() as unknown as HTMLCanvasElement,
+      docParity.pages[0],
+      fullBank,
+      paper,
+      {
+        pxPerMm: 240 / 25.4,
+        forPrint: true,
+        seed: 777,
+        enableCodexEngine: true,
+        onWordRendered: (ev) => printEvents.push(ev),
+      }
+    );
+    assert.equal(screenEvents.length, printEvents.length);
+    assert.deepEqual(
+      screenEvents.map((e) => ({
+        shifts: e.appliedShiftsXHeight,
+        glyphs: e.decision.tokens.map((t) => t.glyphId),
+        branches: e.actualTokenBranches,
+      })),
+      printEvents.map((e) => ({
+        shifts: e.appliedShiftsXHeight,
+        glyphs: e.decision.tokens.map((t) => t.glyphId),
+        branches: e.actualTokenBranches,
+      }))
+    );
+
+    // 3. Completed-frame numeric accumulator on corrupted PNG + table + symbol + font + disabled trajectories
+    const gGoodPng = makeTrajectoryGlyph('good-a', 'а', false);
+    const gBrokenPng: GlyphSample = {
+      ...makeTrajectoryGlyph('broken-l', 'л', false),
+      alphaPngDataUrl: CORRUPT_PNG,
+    };
+    const brokenPngBank: HandwritingBank = {
+      ...makeBank('t04-corrupt-png', [gGoodPng, gBrokenPng]),
+      useTrajectories: false,
+    };
+
+    // Words: "ла" (corrupt PNG + good PNG => mixed-fallback actual!), "лл" (all corrupt PNG => font actual!),
+    // "аа" (good PNG => png actual!), "№" (procedural-symbol!), "Z" (missing glyph => font!), plus table cell "аа" & "лл"
+    const mixedText = 'ла лл аа № Z\n\n| аа | лл |\n| --- | --- |\n| № | Z |\n';
+    const mixedDoc = composeHandwrittenDocument(mixedText, brokenPngBank, paper, 2026, {
+      enableCodexEngine: true,
+    });
+
+    // Predictive summary falsely thinks "лл" and "ла" are PNG because glyph objects exist
+    const predictive = summarizePageRenderBreakdown(mixedDoc.pages[0], brokenPngBank, true);
+    assert.ok(predictive.pngWords >= 5);
+
+    // Actual completed-frame accumulator via onWordRendered reflects true runtime fallback!
+    const actual = createEmptyPageRenderBreakdown();
+    await renderComposedPageToCanvas(
+      env.makeCanvas() as unknown as HTMLCanvasElement,
+      mixedDoc.pages[0],
+      brokenPngBank,
+      paper,
+      {
+        pxPerMm: 3,
+        forPrint: false,
+        seed: 2026,
+        enableCodexEngine: true,
+        onWordRendered: (ev) => accumulateWordRenderEvent(actual, ev),
+      }
+    );
+
+    // Verify all 9 words (5 in line + 4 in table cells) were counted accurately by actualTokenBranches:
+    // "аа" (line + table) = 2 pngWords
+    // "ла" (line) = 1 mixedFallbackWords (corrupt 'л' -> font, good 'а' -> png)
+    // "лл" (line + table) + "Z" (line + table) = 4 fontWords
+    // "№" (line + table) = 2 proceduralSymbolWords
+    assert.equal(actual.totalWords, 9);
+    assert.equal(actual.trajectoryWords, 0);
+    assert.equal(actual.pngWords, 2);
+    assert.equal(actual.mixedFallbackWords, 1);
+    assert.equal(actual.fontWords, 4);
+    assert.equal(actual.proceduralSymbolWords, 2);
+
+    // Verify numeric-only payload: no word text stored anywhere in PageRenderBreakdown
+    const serialized = JSON.stringify(actual);
+    assert.equal(serialized.includes('ла'), false);
+    assert.equal(serialized.includes('аа'), false);
+    assert.equal(serialized.includes('№'), false);
+  } finally {
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: origDocument,
+    });
+    Object.defineProperty(globalThis, 'Image', {
+      configurable: true,
+      value: origImage,
+    });
+  }
+});
+

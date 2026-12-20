@@ -4,7 +4,13 @@ import { createDefaultHandwritingBank } from '../handwriting-bank/defaultProfile
 import type { GlyphSample, HandwritingBank, MatchedToken } from '../handwriting-bank/types';
 import { composeHandwrittenDocument } from '../layout-engine/pageComposer';
 import { getPaperPreset } from '../layout-engine/paperPresets';
-import { optimizeWordTrajectorySpacing } from './trajectorySpacing';
+import { applyChoices } from '../handwriting-bank/variants';
+import { place } from './penMotion.js';
+import {
+  computePlacedWordRightExtentMm,
+  optimizeWordTrajectorySpacing,
+  segmentToSegmentClosest,
+} from './trajectorySpacing';
 
 const TINY_PNG = 'data:image/png;base64,AA==';
 
@@ -456,3 +462,477 @@ test('narrow table cell budget and long word stay deterministic, bounded, and co
   }
   assert.ok(doc10.pages.length >= 1);
 });
+
+test('cache budget quantization never returns a shift exceeding tighter budgets across any call order (0.100, 0.096, 0)', () => {
+  // Craft a colliding pair whose optimal shift is exactly 0.10 (0.05 still has residual collision, 0.10 clears it)
+  const leftStroke = interpolateStroke([
+    [28, 160],
+    [48, 88],
+    [104, 88],
+    [122, 185],
+    [156, 250],
+    [172, 260],
+    [140, 200],
+  ]);
+  const rightStroke = interpolateStroke([
+    [100, 92],
+    [76, 165],
+    [52, 240],
+    [12, 258],
+    [32, 210],
+    [128, 155],
+  ]);
+  const g1 = makeSyntheticGlyph('cache-left', 'щ', [leftStroke], { rightBearing: -0.02 });
+  const g2 = makeSyntheticGlyph('cache-right', 'у', [rightStroke], { leftBearing: -0.02 });
+  const bank = makeBank([g1, g2], { cursiveJoin: 0.85, letterSpacing: -0.04 });
+  const tokens = tokensFromGlyphs([g1, g2]);
+
+  const callWith = (budget: number) =>
+    optimizeWordTrajectorySpacing({
+      tokens,
+      bank,
+      enableCodexEngine: true,
+      xHeightMm: 3.15,
+      widthScale: 1.0,
+      letterSpacing: -0.04,
+      lineStepMm: 5.0,
+      maxExtraXHeight: budget,
+    });
+
+  // Confirm unconstrained / 0.100 optimum uses 0.10
+  const base100 = callWith(0.1);
+  assert.equal(base100.totalExtraXHeight, 0.1, `Expected 0.10 optimum, got ${base100.totalExtraXHeight}`);
+
+  // Run all critical permutations on the SAME bank instance to verify cache isolation
+  const orders: Array<[number, number, number]> = [
+    [0.1, 0.096, 0],
+    [0, 0.096, 0.1],
+    [0.096, 0.1, 0],
+    [0.1, 0, 0.096],
+  ];
+  for (const order of orders) {
+    for (const b of order) {
+      const res = callWith(b);
+      assert.ok(
+        res.totalExtraXHeight <= b + 1e-9,
+        `Order ${order.join('->')}: budget ${b} returned oversized shift ${res.totalExtraXHeight}`
+      );
+      if (b === 0) assert.equal(res.totalExtraXHeight, 0);
+      if (b === 0.096) assert.ok(res.totalExtraXHeight <= 0.05 + 1e-9);
+      if (b === 0.1) assert.equal(res.totalExtraXHeight, 0.1);
+    }
+  }
+});
+
+test('continuous segment check catches crossings between sparse vertices and evaluates tight pairs (щу, уд, зд, дд) and 8 words at 5mm and 10mm', () => {
+  // 1. Direct segment crossing check
+  const cross = segmentToSegmentClosest(
+    { x: 0, y: 10 },
+    { x: 20, y: 30 },
+    { x: 0, y: 30 },
+    { x: 20, y: 10 }
+  );
+  assert.ok(cross.dist < 1e-9, `Crossing segments must report 0 distance, got ${cross.dist}`);
+
+  // 2. Sparse-vertex crossing loops (step ~3.5px <= 4px penMotion limit, long 120-pt stroke to defeat naive subsampling)
+  const longLeftLoop: StrokePt[] = [];
+  for (let i = 0; i <= 70; i++) {
+    const t = i / 70;
+    const x = Math.round(28 + t * 136);
+    const y = Math.round(160 + Math.sin(t * Math.PI) * 110);
+    longLeftLoop.push([x, y, 7, 230]);
+  }
+  const longRightLoop: StrokePt[] = [];
+  for (let i = 0; i <= 70; i++) {
+    const t = i / 70;
+    const x = Math.round(12 + (1 - t) * 124);
+    const y = Math.round(165 + Math.sin(t * Math.PI) * 112);
+    longRightLoop.push([x, y, 7, 230]);
+  }
+  const sparseL = makeSyntheticGlyph('sparse-l', 'щ', [longLeftLoop], { rightBearing: -0.1 });
+  const sparseR = makeSyntheticGlyph('sparse-r', 'у', [longRightLoop], { leftBearing: -0.1 });
+  const sparseBank = makeBank([sparseL, sparseR], { cursiveJoin: 0.85, letterSpacing: -0.05 });
+  const sparseRes = optimizeWordTrajectorySpacing({
+    tokens: tokensFromGlyphs([sparseL, sparseR]),
+    bank: sparseBank,
+    enableCodexEngine: true,
+    xHeightMm: 3.15,
+    widthScale: 1.0,
+    letterSpacing: -0.05,
+    lineStepMm: 5.0,
+  });
+  assert.ok(sparseRes.baseDescenderCollision > 0, 'Must detect descender intersection on long contour');
+  assert.ok(sparseRes.totalExtraXHeight > 0, 'Must shift colliding long contours');
+  assert.ok(sparseRes.finalDescenderCollision < sparseRes.baseDescenderCollision);
+
+  // 3. Synthetic alphabet covering щу, уд, зд, дд and 8 target words:
+  // щука, здание, поддержка, выход, буквы, линия, юла, нить
+  const makeLeftSweepDescender = (id: string, ch: string, reachX = 6, rightReachX = 166) => {
+    const s = interpolateStroke([
+      [112, 92],
+      [88, 165],
+      [rightReachX, 240],
+      [80, 266],
+      [reachX, 250],
+      [40, 200],
+      [132, 152],
+    ]);
+    return makeSyntheticGlyph(id, ch, [s], { leftBearing: -0.08, rightBearing: -0.06 });
+  };
+  const makeRightTailDescender = (id: string, ch: string) => {
+    const s = interpolateStroke([
+      [28, 156],
+      [48, 88],
+      [84, 165],
+      [112, 88],
+      [124, 185],
+      [164, 248],
+      [172, 260],
+      [144, 212],
+      [126, 172],
+    ]);
+    return makeSyntheticGlyph(id, ch, [s], { leftBearing: -0.04, rightBearing: -0.08 });
+  };
+
+  const glyphs: GlyphSample[] = [
+    makeRightTailDescender('g-shch', 'щ'),
+    makeLeftSweepDescender('g-u', 'у', 14, 168),
+    makeRightTailDescender('g-z', 'з'),
+    makeLeftSweepDescender('g-d', 'д', 10, 168),
+    makeNormalBodyGlyph('g-k', 'к'),
+    makeNormalBodyGlyph('g-a', 'а'),
+    makeNormalBodyGlyph('g-n', 'н'),
+    makeNormalBodyGlyph('g-i', 'и'),
+    makeNormalBodyGlyph('g-e', 'е'),
+    makeNormalBodyGlyph('g-p', 'п'),
+    makeNormalBodyGlyph('g-o', 'о'),
+    makeNormalBodyGlyph('g-r', 'р'),
+    makeNormalBodyGlyph('g-zh', 'ж'),
+    makeNormalBodyGlyph('g-v', 'в'),
+    makeNormalBodyGlyph('g-y', 'ы'),
+    makeNormalBodyGlyph('g-h', 'х'),
+    makeNormalBodyGlyph('g-b', 'б'),
+    makeNormalBodyGlyph('g-l', 'л'),
+    makeNormalBodyGlyph('g-ya', 'я'),
+    makeNormalBodyGlyph('g-yu', 'ю'),
+    makeNormalBodyGlyph('g-t', 'т'),
+    makeNormalBodyGlyph('g-soft', 'ь'),
+  ];
+  const bank = makeBank(glyphs, { cursiveJoin: 0.85, letterSpacing: -0.04 });
+  const byChar = new Map(glyphs.map((g) => [g.text, g]));
+
+  // Verify all 4 tight pairs have detectable initial loop collision and reduce after spacing
+  for (const pair of ['щу', 'уд', 'зд', 'дд']) {
+    const toks = tokensFromGlyphs(Array.from(pair, (c) => byChar.get(c)!));
+    const res = optimizeWordTrajectorySpacing({
+      tokens: toks,
+      bank,
+      enableCodexEngine: true,
+      xHeightMm: 3.15,
+      widthScale: 1.0,
+      letterSpacing: -0.04,
+      lineStepMm: 5.0,
+    });
+    assert.ok(res.baseLoopIntersections > 0, `Pair "${pair}" should exhibit initial loop overlap`);
+    assert.ok(res.totalExtraXHeight > 0, `Pair "${pair}" should receive positive shift`);
+    assert.ok(
+      res.finalDescenderCollision < res.baseDescenderCollision,
+      `Pair "${pair}" descender collision should decrease`
+    );
+  }
+
+  // Verify all 8 target words at 5mm and 10mm
+  const targetWords = ['щука', 'здание', 'поддержка', 'выход', 'буквы', 'линия', 'юла', 'нить'];
+  for (const stepMm of [5.0, 10.0]) {
+    let totalBefore = 0;
+    let totalAfter = 0;
+    for (const w of targetWords) {
+      const toks = tokensFromGlyphs(Array.from(w, (c) => byChar.get(c)!));
+      const res = optimizeWordTrajectorySpacing({
+        tokens: toks,
+        bank,
+        enableCodexEngine: true,
+        xHeightMm: 3.15,
+        widthScale: 1.0,
+        letterSpacing: -0.04,
+        lineStepMm: stepMm,
+      });
+      totalBefore += res.baseLoopIntersections;
+      totalAfter += res.finalLoopIntersections;
+      if (res.baseLoopIntersections === 0 && res.baseCollisionScore <= 0.05) {
+        assert.deepEqual(res.replacedTokenIndices, [], `Non-colliding "${w}" must keep original forms`);
+      }
+      assert.ok(res.finalDescenderCollision <= res.baseDescenderCollision + 0.05);
+    }
+    assert.ok(totalBefore > 0, `Expected synthetic loop collisions at ${stepMm}mm`);
+    assert.ok(totalAfter < totalBefore, `Expected fewer loop intersections at ${stepMm}mm (${totalBefore} -> ${totalAfter})`);
+  }
+});
+
+test('unlocked compatible alternative clears residual collision while checking both boundaries; locked variant and unresolvable cases preserve original strokes', () => {
+  // Deeply colliding pair "уда": left 'у' has huge right loop, primary 'д' has huge left loop (even +0.16 shift still collides).
+  const gU = makeSyntheticGlyph(
+    'alt-u',
+    'у',
+    [
+      interpolateStroke([
+        [24, 155],
+        [44, 88],
+        [96, 88],
+        [116, 185],
+        [168, 250],
+        [174, 270],
+        [146, 210],
+        [124, 165],
+      ]),
+    ],
+    { rightBearing: -0.18 }
+  );
+  const gDWide = makeSyntheticGlyph(
+    'd-wide',
+    'д',
+    [
+      interpolateStroke([
+        [112, 92],
+        [88, 165],
+        [100, 236],
+        [4, 266],
+        [12, 232],
+        [52, 188],
+        [126, 152],
+      ]),
+    ],
+    { leftBearing: -0.18 }
+  );
+  // Alternative 1: avoids left 'у' BUT crashes into right 'а' (must be rejected when checking both boundaries!)
+  const gDRightCrash = makeSyntheticGlyph(
+    'd-alt-bad-right',
+    'д',
+    [
+      interpolateStroke([
+        [96, 92],
+        [84, 165],
+        [116, 230],
+        [172, 260],
+        [174, 224],
+        [136, 175],
+      ]),
+    ],
+    { leftBearing: -0.02, rightBearing: -0.18 }
+  );
+  // Alternative 2: clean compact lower loop on 'д' — clears BOTH left ('у') and right ('а') boundaries!
+  const gDCompact = makeSyntheticGlyph(
+    'd-alt-clean',
+    'д',
+    [
+      interpolateStroke([
+        [76, 92],
+        [68, 165],
+        [82, 226],
+        [66, 254],
+        [54, 222],
+        [92, 170],
+        [128, 152],
+      ]),
+    ],
+    { leftBearing: -0.02, rightBearing: -0.02 }
+  );
+  // Right neighbor 'а' with a lower left-side secondary tail to catch gDRightCrash on the right boundary
+  const gARightNeighbor = makeSyntheticGlyph(
+    'alt-a-right',
+    'а',
+    [
+      interpolateStroke([
+        [44, 156],
+        [64, 92],
+        [104, 92],
+        [124, 160],
+        [140, 152],
+      ]),
+      interpolateStroke([
+        [16, 240],
+        [36, 256],
+        [48, 230],
+      ]),
+    ],
+    { leftBearing: -0.14 }
+  );
+
+  // Uppercase 'Д' must NEVER be chosen as alternative for lowercase 'д'
+  const gDUpper = makeSyntheticGlyph('D-upper', 'Д', gDCompact.penPaths!);
+
+  const bankWithAlts = makeBank(
+    [gU, gDWide, gDRightCrash, gDCompact, gARightNeighbor, gDUpper],
+    { cursiveJoin: 0.85, letterSpacing: -0.04 }
+  );
+  const tokens = tokensFromGlyphs([gU, gDWide, gARightNeighbor]);
+
+  // A. Unlocked: chooses d-alt-clean (NOT d-alt-bad-right, NOT D-upper), clears collision completely
+  const unlocked = optimizeWordTrajectorySpacing({
+    tokens,
+    bank: bankWithAlts,
+    enableCodexEngine: true,
+    xHeightMm: 3.15,
+    widthScale: 1.0,
+    letterSpacing: -0.04,
+    lineStepMm: 5.0,
+  });
+  assert.ok(unlocked.baseLoopIntersections > 0);
+  assert.equal(unlocked.resolvedGlyphs[1].id, 'd-alt-clean');
+  assert.deepEqual(unlocked.replacedTokenIndices, [1]);
+  assert.equal(unlocked.finalLoopIntersections, 0);
+  assert.equal(unlocked.unresolvedConflict, false);
+
+  // B. User-locked variant via lockedChars: MUST NOT swap d-wide, marks unresolvedConflict=true
+  const lockedBySet = optimizeWordTrajectorySpacing({
+    tokens,
+    bank: bankWithAlts,
+    enableCodexEngine: true,
+    xHeightMm: 3.15,
+    widthScale: 1.0,
+    letterSpacing: -0.04,
+    lineStepMm: 5.0,
+    lockedChars: new Set(['д']),
+  });
+  assert.equal(lockedBySet.resolvedGlyphs[1].id, 'd-wide');
+  assert.deepEqual(lockedBySet.replacedTokenIndices, []);
+  assert.equal(lockedBySet.unresolvedConflict, true);
+  assert.ok(lockedBySet.finalLoopIntersections > 0);
+
+  // C. User-locked via applyChoices: bank only contains d-wide, same protection
+  const lockedBank = applyChoices(bankWithAlts, { д: 'd-wide' });
+  const lockedByChoices = optimizeWordTrajectorySpacing({
+    tokens,
+    bank: lockedBank,
+    enableCodexEngine: true,
+    xHeightMm: 3.15,
+    widthScale: 1.0,
+    letterSpacing: -0.04,
+    lineStepMm: 5.0,
+  });
+  assert.equal(lockedByChoices.resolvedGlyphs[1].id, 'd-wide');
+  assert.equal(lockedByChoices.unresolvedConflict, true);
+
+  // D. Unresolvable case (bank has NO safe alternative & zero budget): strokes untouched, unresolvedConflict=true
+  const noAltBank = makeBank([gU, gDWide], { cursiveJoin: 0.85, letterSpacing: -0.04 });
+  const origSnapshot = JSON.stringify(gDWide.penPaths);
+  const unresolvable = optimizeWordTrajectorySpacing({
+    tokens: tokensFromGlyphs([gU, gDWide]),
+    bank: noAltBank,
+    enableCodexEngine: true,
+    xHeightMm: 3.15,
+    widthScale: 1.0,
+    letterSpacing: -0.04,
+    lineStepMm: 5.0,
+    maxExtraXHeight: 0,
+  });
+  assert.equal(unresolvable.totalExtraXHeight, 0);
+  assert.deepEqual(unresolvable.shiftsXHeight, [0, 0]);
+  assert.equal(unresolvable.unresolvedConflict, true);
+  assert.ok(unresolvable.finalLoopIntersections > 0);
+  assert.equal(JSON.stringify(gDWide.penPaths), origSnapshot, 'Original glyph strokes must never be mutated');
+});
+
+test('layout persists zero-array trajectoryPairShifts, respects physical right edge (slant, scale, overhang), and runs fast on long text', () => {
+  const g1 = makeRightDescenderLoopGlyph('rt-shch', 'щ');
+  const g2 = makeLeftDescenderLoopGlyph('rt-u', 'у');
+  const g3 = makeNormalBodyGlyph('rt-k', 'к');
+  const g4 = makeNormalBodyGlyph('rt-a', 'а');
+  const bank = makeBank([g1, g2, g3, g4], {
+    cursiveJoin: 0.85,
+    letterSpacing: -0.04,
+    wordTiltJitterDeg: 1.8,
+  });
+
+  // Non-colliding word ("кака") and colliding word ("щука") in tight A5 notebook + duplex mirrored pages + table
+  const basePaper = getPaperPreset('a5-grid-real');
+  const longParagraph = Array.from({ length: 160 }, (_, i) => (i % 2 === 0 ? 'щука' : 'кака')).join(' ');
+  const docText = `${longParagraph}\n\n| Поле | Узкая |\n| --- | --- |\n| кака | щука |\n\n${longParagraph}`;
+
+  const t0 = performance.now();
+  const doc1 = composeHandwrittenDocument(docText, bank, basePaper, 2026, {
+    enableCodexEngine: true,
+  });
+  const t1 = performance.now();
+  const doc2 = composeHandwrittenDocument(docText, bank, basePaper, 2026, {
+    enableCodexEngine: true,
+  });
+
+  assert.ok(doc1.pages.length >= 2, 'Long text should span front & back duplex pages');
+  assert.ok(t1 - t0 < 2500, `Long text layout took too long: ${(t1 - t0).toFixed(1)}ms`);
+
+  let checkedWords = 0;
+  let zeroPlanCount = 0;
+  for (const page of doc1.pages) {
+    for (const line of page.lines) {
+      assert.ok(typeof line.maxRightMm === 'number' && line.maxRightMm > line.leftXMm);
+      for (const word of line.words) {
+        if (word.tokens.length >= 2 && word.tokens.every((t) => Boolean(t.glyph))) {
+          checkedWords++;
+          // Finalized trajectoryPairShifts MUST ALWAYS be present (even when all zeros!)
+          assert.ok(
+            Array.isArray(word.trajectoryPairShifts) &&
+              word.trajectoryPairShifts.length === word.tokens.length,
+            `Word "${word.text}" must persist finalized trajectoryPairShifts`
+          );
+          if (word.trajectoryPairShifts.every((s) => s === 0)) {
+            zeroPlanCount++;
+          }
+          // Check physical right edge including overhangs, scale, and tilt
+          const placed = word.tokens.map((t, idx) => {
+            const g = t.glyph!;
+            const shiftU = word.trajectoryPairShifts![idx] * 40 * line.dynamics.effectiveWidthScale;
+            return { g, shiftU };
+          });
+          let cursorU = 0;
+          const placedGlyphs = placed.map(({ g, shiftU }, idx) => {
+            if (idx > 0) cursorU += shiftU;
+            const lbU = (g.leftBearing ?? 0) * 40 * line.dynamics.effectiveWidthScale;
+            const rbU = (g.rightBearing ?? 0) * 40 * line.dynamics.effectiveWidthScale;
+            const pg = place(
+              g,
+              cursorU + lbU,
+              0,
+              line.dynamics.effectiveWidthScale,
+              1,
+              0,
+              1,
+              68.8,
+              34
+            );
+            cursorU += Math.max(
+              8,
+              g.width * line.dynamics.effectiveWidthScale +
+                lbU +
+                rbU +
+                (idx < placed.length - 1 ? bank.style.letterSpacing * 40 * 0.58 : 0)
+            );
+            return pg;
+          });
+          const rightExtentMm = computePlacedWordRightExtentMm(
+            placedGlyphs,
+            cursorU,
+            bank.style.xHeightMm,
+            Math.abs(word.dynamics.tiltDeg) + 0.5
+          );
+          // Physical right edge of any shifted word stays within line's maxRightMm (+ small natural glyph overshoot if unshifted)
+          if (word.trajectoryPairShifts.some((s) => s > 0)) {
+            assert.ok(
+              word.xMm + rightExtentMm <= (line.maxRightMm ?? page.widthMm) + 1.5,
+              `Shifted word "${word.text}" exceeded physical right edge`
+            );
+          }
+        }
+      }
+    }
+  }
+  assert.ok(checkedWords >= 80);
+  assert.ok(zeroPlanCount > 0, 'Non-colliding words must persist explicit all-zero trajectoryPairShifts');
+
+  // Repeat composition produces byte-identical layout plans
+  assert.deepEqual(
+    doc1.pages.map((p) => p.lines.map((l) => l.words.map((w) => w.trajectoryPairShifts))),
+    doc2.pages.map((p) => p.lines.map((l) => l.words.map((w) => w.trajectoryPairShifts)))
+  );
+});
+

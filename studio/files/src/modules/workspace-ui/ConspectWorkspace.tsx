@@ -38,9 +38,11 @@ import {
 } from '../layout-engine/docxToConspect';
 import { INK_SHADE_PRESETS } from '../ink-renderer/inkPalette';
 import {
+  accumulateWordRenderEvent,
+  createEmptyPageRenderBreakdown,
   getBankTrajectoryStats,
   renderComposedPageToCanvas,
-  summarizePageRenderBreakdown,
+  type PageRenderBreakdown,
 } from '../ink-renderer/sheetRenderer';
 
 const QUICK_SYMBOLS = [
@@ -131,13 +133,26 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const [renderedBreakdown, setRenderedBreakdown] = useState<PageRenderBreakdown | null>(null);
+  const renderSeqRef = useRef(0);
+
+  const lockedChars = useMemo(() => {
+    const set = new Set<string>();
+    for (const [ch, id] of Object.entries(choices)) {
+      if (id) set.add(ch);
+    }
+    return set;
+  }, [choices]);
 
   const composed = useMemo(
     () =>
       bank
-        ? composeHandwrittenDocument(text, bank, paper, seed, { enableCodexEngine })
+        ? composeHandwrittenDocument(text, bank, paper, seed, {
+            enableCodexEngine,
+            lockedChars,
+          })
         : null,
-    [text, bank, paper, seed, enableCodexEngine]
+    [text, bank, paper, seed, enableCodexEngine, lockedChars]
   );
 
   const pageCount = composed?.pages.length ?? 0;
@@ -151,20 +166,30 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
   }, [activePageIndex, pageCount]);
 
   useEffect(() => {
+    const renderId = ++renderSeqRef.current;
     const canvas = canvasRef.current;
-    if (!canvas || !currentPage || !bank) return;
+    if (!canvas || !currentPage || !bank) {
+      setRenderedBreakdown(null);
+      return;
+    }
     let cancelled = false;
     const buffer = document.createElement('canvas');
+    const frameBreakdown = createEmptyPageRenderBreakdown();
     void renderComposedPageToCanvas(buffer, currentPage, bank, paper, {
       pxPerMm: 5.2,
       forPrint: previewForPrint,
       seed,
       enableCodexEngine,
+      onWordRendered: (event) => {
+        if (cancelled || renderId !== renderSeqRef.current) return;
+        accumulateWordRenderEvent(frameBreakdown, event);
+      },
     }).then(() => {
-      if (cancelled) return;
+      if (cancelled || renderId !== renderSeqRef.current) return;
       canvas.width = buffer.width;
       canvas.height = buffer.height;
       canvas.getContext('2d')?.drawImage(buffer, 0, 0);
+      setRenderedBreakdown(frameBreakdown);
     });
     return () => {
       cancelled = true;
@@ -335,10 +360,6 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
     compareMode === 'codex-only' && Boolean(originalBank) && isLegacySyntheticBank(originalBank);
   const isCodexSlotEmpty = compareMode === 'codex-only' && !bank;
   const trajectoryStats = useMemo(() => getBankTrajectoryStats(originalBank), [originalBank]);
-  const pageRenderBreakdown = useMemo(
-    () => summarizePageRenderBreakdown(currentPage, bank, enableCodexEngine),
-    [currentPage, bank, enableCodexEngine]
-  );
   const trajectoriesEnabled =
     enableCodexEngine && trajectoryStats.available && originalBank?.useTrajectories !== false;
   const slotModeLabel =
@@ -354,7 +375,10 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
     if (!bank) {
       return codexStatus === 'loading' ? 'Загрузка отдельного банка C…' : 'Банк C не загружен';
     }
-    if (pageRenderBreakdown.totalWords === 0) {
+    if (!renderedBreakdown) {
+      return 'Отрисовка страницы…';
+    }
+    if (renderedBreakdown.totalWords === 0) {
       return !enableCodexEngine
         ? 'Страница пуста (движок выключен)'
         : trajectoriesEnabled
@@ -362,22 +386,22 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
           : 'Страница пуста (PNG-режим)';
     }
     const parts: string[] = [];
-    if (pageRenderBreakdown.trajectoryWords > 0) {
-      parts.push(`траектории ${pageRenderBreakdown.trajectoryWords}/${pageRenderBreakdown.totalWords}`);
+    if (renderedBreakdown.trajectoryWords > 0) {
+      parts.push(`траектории ${renderedBreakdown.trajectoryWords}/${renderedBreakdown.totalWords}`);
     }
-    if (pageRenderBreakdown.pngWords > 0) {
+    if (renderedBreakdown.pngWords > 0) {
       parts.push(
-        `${enableCodexEngine ? 'PNG+связки' : 'PNG'} ${pageRenderBreakdown.pngWords}`
+        `${enableCodexEngine ? 'PNG+связки' : 'PNG'} ${renderedBreakdown.pngWords}`
       );
     }
-    if (pageRenderBreakdown.proceduralSymbolWords > 0) {
-      parts.push(`символы ${pageRenderBreakdown.proceduralSymbolWords}`);
+    if (renderedBreakdown.proceduralSymbolWords > 0) {
+      parts.push(`символы ${renderedBreakdown.proceduralSymbolWords}`);
     }
-    if (pageRenderBreakdown.fontWords > 0) {
-      parts.push(`шрифт ${pageRenderBreakdown.fontWords}`);
+    if (renderedBreakdown.fontWords > 0) {
+      parts.push(`шрифт ${renderedBreakdown.fontWords}`);
     }
-    if (pageRenderBreakdown.mixedFallbackWords > 0) {
-      parts.push(`смеш. резерв ${pageRenderBreakdown.mixedFallbackWords}`);
+    if (renderedBreakdown.mixedFallbackWords > 0) {
+      parts.push(`смеш. резерв ${renderedBreakdown.mixedFallbackWords}`);
     }
     const modeNote = !enableCodexEngine
       ? ' · движок выключен'
@@ -390,7 +414,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
     codexStatus,
     enableCodexEngine,
     originalBank?.useTrajectories,
-    pageRenderBreakdown,
+    renderedBreakdown,
     trajectoriesEnabled,
     trajectoryStats.available,
   ]);
