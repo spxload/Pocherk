@@ -11,6 +11,11 @@ import {
 import { fitLoops } from './loopFit';
 import { measureEnds, penLink, type InkPoint } from './penLinks';
 import { supported, place, plan, ink } from './penMotion.js';
+import {
+  computePlacedWordRightExtentMm,
+  placeTrajectoryWord,
+  type TrajectoryTokenPlacement,
+} from './trajectorySpacing';
 
 export type WordRenderBranch =
   | 'trajectories'
@@ -51,6 +56,16 @@ export interface WordRenderExecutionEvent {
   invokedInk: boolean;
   actualTokenBranches: Array<'trajectory' | 'png' | 'procedural-symbol' | 'font'>;
   appliedShiftsXHeight: number[];
+  /** Applied glyph IDs (null for non-glyph tokens) */
+  appliedGlyphIds?: Array<string | null>;
+  /** Exact word origin X in mm */
+  wordOriginXMm?: number;
+  /** Exact cursor advance end X in mm */
+  cursorEndXMm?: number;
+  /** Exact physical rightmost ink X in mm (including pen radius & tilt) measured BEFORE canvas clipping */
+  renderedInkRightMm?: number;
+  /** Effective line/cell right boundary in mm */
+  maxRightMm?: number;
 }
 
 export interface PageRenderBreakdown {
@@ -327,18 +342,19 @@ function drawHandLine(
 ): void {
   const dist = Math.hypot(x2 - x1, y2 - y1);
   const segments = Math.max(3, Math.round(dist / 26));
+  const lineRng = createSeededRandom(Math.floor(rng() * 0x7fffffff) ^ 0x51a7);
   ctx.save();
   ctx.strokeStyle = color;
   ctx.lineWidth = thicknessPx;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   ctx.beginPath();
-  ctx.moveTo(x1 + (rng() - 0.5) * wobblePx * 0.5, y1 + (rng() - 0.5) * wobblePx);
+  ctx.moveTo(x1 + (lineRng() - 0.5) * wobblePx * 0.5, y1 + (lineRng() - 0.5) * wobblePx);
   for (let i = 1; i <= segments; i++) {
     const t = i / segments;
     const isHorizontal = Math.abs(x2 - x1) >= Math.abs(y2 - y1);
-    const jx = isHorizontal ? 0 : (rng() - 0.5) * wobblePx * 1.15;
-    const jy = isHorizontal ? (rng() - 0.5) * wobblePx * 1.15 : 0;
+    const jx = isHorizontal ? 0 : (lineRng() - 0.5) * wobblePx * 1.15;
+    const jy = isHorizontal ? (lineRng() - 0.5) * wobblePx * 1.15 : 0;
     const px = x1 + (x2 - x1) * t + jx;
     const py = y1 + (y2 - y1) * t + jy;
     ctx.lineTo(px, py);
@@ -451,7 +467,7 @@ function renderComposedLine(
   let headingEndPx = 0;
   let prevWordEndPx = -1;
   const minWordGapPx = Math.max(
-    1.8,
+    0.35 * pxPerMm,
     style.xHeightMm *
       cellScaleMult *
       Math.max(0.55, style.wordSpacing * (options.inTableCell ? 0.58 : 0.72)) *
@@ -524,16 +540,18 @@ function renderComposedLine(
 
     ctx.save();
     ctx.translate(wordXPx, wordBaselinePx);
-    ctx.rotate((word.dynamics.tiltDeg * (options.inTableCell ? 0.55 : 1.0) * Math.PI) / 180);
+    const wordTiltDeg = word.dynamics.tiltDeg * (options.inTableCell ? 0.55 : 1.0);
+    ctx.rotate((wordTiltDeg * Math.PI) / 180);
 
     const useCodexEngine = options.enableCodexEngine !== false;
     const wordDecision = explainWordRenderDecision(word.text, word.tokens, bank, useCodexEngine);
     const useMotion = wordDecision.useTrajectories;
-    const paths: ReturnType<typeof place>[] = [];
+    let paths: ReturnType<typeof place>[] = [];
     const actualTokenBranches: Array<'trajectory' | 'png' | 'procedural-symbol' | 'font'> = [];
     const unit = targetXHeightPx / 40;
     let cursorPx = 0;
     let previousEnd: InkPoint | null = null;
+    let renderedInkRightMm: number | undefined;
 
     // Strictly honor the finalized layout plan (including all-zero plans when budget forbade shifts).
     // For legacy ComposedPage objects lacking trajectoryPairShifts, stay safely at zero shifts
@@ -549,59 +567,106 @@ function renderComposedLine(
       appliedShiftsXHeight = word.trajectoryPairShifts;
     }
 
-    for (let tIdx = 0; tIdx < word.tokens.length; tIdx++) {
-      const token: MatchedToken = word.tokens[tIdx];
-      if (useMotion && tIdx > 0 && appliedShiftsXHeight[tIdx] > 0) {
-        cursorPx += appliedShiftsXHeight[tIdx] * targetXHeightPx * line.dynamics.effectiveWidthScale;
+    let invokedInk = false;
+    if (useMotion) {
+      const hasStoredTokenPlans =
+        Array.isArray(word.trajectoryTokenPlans) &&
+        word.trajectoryTokenPlans.length === word.tokens.length;
+      const effectiveTokenPlans: TrajectoryTokenPlacement[] = hasStoredTokenPlans
+        ? word.trajectoryTokenPlans!
+        : word.tokens.map(() => {
+            const alpha = Math.max(
+              0.52,
+              Math.min(1, word.dynamics.inkOpacity * (0.93 + rng() * 0.12))
+            );
+            const scaleJitter = 0.985 + rng() * 0.03;
+            const yShiftMm = (rng() - 0.5) * 0.08;
+            const extraTiltRad = ((rng() - 0.5) * 0.9 * Math.PI) / 180;
+            return { scaleJitter, yShiftMm, extraTiltRad, alpha };
+          });
+
+      const trajGlyphs: GlyphSample[] = [];
+      for (const token of word.tokens) {
+        actualTokenBranches.push('trajectory');
+        trajGlyphs.push(token.glyph!);
       }
 
-      const charScaleJitter = 0.97 + rng() * 0.06;
-      const charYShift = (rng() - 0.5) * 0.2 * pxPerMm;
-      const charAlpha = Math.max(
-        0.52,
-        Math.min(1, word.dynamics.inkOpacity * (0.93 + rng() * 0.12))
-      );
+      const placedGeom = placeTrajectoryWord({
+        glyphs: trajGlyphs,
+        shiftsXHeight: appliedShiftsXHeight,
+        xHeightMm: style.xHeightMm * cellScaleMult * sizeFactor,
+        widthScale: line.dynamics.effectiveWidthScale,
+        letterSpacing: style.letterSpacing,
+        lineStepMm: options.lineStep ?? 5,
+        wordScale: word.dynamics.scaleJitter,
+        tokenPlans: effectiveTokenPlans,
+      });
 
-      const spriteCanvas = token.glyph
-        ? getCachedTintedSprite(token.glyph, style.inkColorHex)
-        : null;
+      paths = placedGeom.placed;
+      cursorPx = placedGeom.cursorAdvanceMm * pxPerMm;
 
-      if (token.glyph && (useMotion || spriteCanvas)) {
-        // Real / calibrated personal handwriting alpha-sprite or pen trajectory with optical bearings
-        const spriteScaleJitter = 0.985 + rng() * 0.03;
-        const spriteYShift = (rng() - 0.5) * 0.08 * pxPerMm;
-        const refH = Math.max(8, token.glyph.refXHeightPx);
-        const scale = (targetXHeightPx / refH) * spriteScaleJitter;
-        const glyphW = spriteCanvas ? spriteCanvas.width : token.glyph.width;
-        const glyphH = spriteCanvas ? spriteCanvas.height : token.glyph.height;
-        const drawW = glyphW * scale * line.dynamics.effectiveWidthScale;
-        const drawH = glyphH * scale;
-        const baselineInImg = drawH * token.glyph.baselineRatio;
-        const lbPx =
-          (token.glyph.leftBearing ?? 0) * targetXHeightPx * spriteScaleJitter * line.dynamics.effectiveWidthScale;
-        const rbPx =
-          (token.glyph.rightBearing ?? 0) * targetXHeightPx * spriteScaleJitter * line.dynamics.effectiveWidthScale;
+      if (paths.length) {
+        invokedInk = true;
+        const route = plan(paths, style.cursiveJoin);
+        const inkRightOffsetMm = computePlacedWordRightExtentMm(
+          paths,
+          placedGeom.cursorEndU,
+          placedGeom.effectiveXHeightMm,
+          0,
+          {
+            exactTiltDeg: wordTiltDeg,
+            scaleMultiplier: 1.0,
+            route: route as NonNullable<Parameters<typeof computePlacedWordRightExtentMm>[4]>['route'],
+          }
+        );
+        renderedInkRightMm = wordXPx / pxPerMm + inkRightOffsetMm;
 
-        const extraTilt = ((rng() - 0.5) * 0.9 * Math.PI) / 180;
+        if (!ink(ctx, route, unit, style.inkColorHex)) {
+          // Bound offscreen memory for unusually long unbroken strings
+          for (const path of paths) {
+            ink(ctx, plan([path], 0), unit, style.inkColorHex);
+          }
+        }
+      }
+    } else {
+      for (let tIdx = 0; tIdx < word.tokens.length; tIdx++) {
+        const token: MatchedToken = word.tokens[tIdx];
 
-        if (useMotion) {
-          previousEnd = null;
-          actualTokenBranches.push('trajectory');
-          const step = (options.lineStep ?? 5) * pxPerMm;
-          paths.push(
-            place(
-              token.glyph,
-              (cursorPx + lbPx) / unit,
-              spriteYShift / unit,
-              (scale * line.dynamics.effectiveWidthScale) / unit,
-              scale / unit,
-              extraTilt,
-              charAlpha,
-              Math.max(68.8, (step * 0.83) / unit),
-              Math.min(64.8, Math.max(34, step / unit - 46.4))
-            )
-          );
-        } else if (spriteCanvas) {
+        const charScaleJitter = 0.97 + rng() * 0.06;
+        const charYShift = (rng() - 0.5) * 0.2 * pxPerMm;
+        const charAlpha = Math.max(
+          0.52,
+          Math.min(1, word.dynamics.inkOpacity * (0.93 + rng() * 0.12))
+        );
+
+        const spriteCanvas = token.glyph
+          ? getCachedTintedSprite(token.glyph, style.inkColorHex)
+          : null;
+
+        if (token.glyph && spriteCanvas) {
+          // Real / calibrated personal handwriting alpha-sprite with optical bearings
+          const spriteScaleJitter = 0.985 + rng() * 0.03;
+          const spriteYShift = (rng() - 0.5) * 0.08 * pxPerMm;
+          const refH = Math.max(8, token.glyph.refXHeightPx);
+          const scale = (targetXHeightPx / refH) * spriteScaleJitter;
+          const glyphW = spriteCanvas.width;
+          const glyphH = spriteCanvas.height;
+          const drawW = glyphW * scale * line.dynamics.effectiveWidthScale;
+          const drawH = glyphH * scale;
+          const baselineInImg = drawH * token.glyph.baselineRatio;
+          const lbPx =
+            (token.glyph.leftBearing ?? 0) *
+            targetXHeightPx *
+            spriteScaleJitter *
+            line.dynamics.effectiveWidthScale;
+          const rbPx =
+            (token.glyph.rightBearing ?? 0) *
+            targetXHeightPx *
+            spriteScaleJitter *
+            line.dynamics.effectiveWidthScale;
+
+          const extraTilt = ((rng() - 0.5) * 0.9 * Math.PI) / 180;
+
           actualTokenBranches.push('png');
           ctx.save();
           ctx.globalAlpha = charAlpha;
@@ -656,104 +721,94 @@ function renderComposedLine(
           }
 
           ctx.restore();
-        }
 
-        const isLastInWord = tIdx === word.tokens.length - 1;
-        const intraWordKernPx = isLastInWord ? 0 : style.letterSpacing * targetXHeightPx * 0.58;
-        const naturalAdvPx = drawW + lbPx + rbPx;
-        cursorPx += Math.max(targetXHeightPx * 0.2, naturalAdvPx + intraWordKernPx);
-      } else if (hasHandwrittenSymbolStroke(token.text)) {
-        previousEnd = null;
-        actualTokenBranches.push('procedural-symbol');
-        // Procedural handwritten pen-stroke symbol (Greek, math, physics, arrows, №, §, °, etc.)
-        const advPx = drawHandwrittenSymbolStroke(
-          ctx,
-          token.text,
-          cursorPx,
-          charYShift,
-          targetXHeightPx * charScaleJitter,
-          {
-            inkHex: style.inkColorHex,
-            alpha: charAlpha,
-            strokeWeight: style.strokeWeight * (options.isTableHeader ? 1.15 : 1.0),
-            widthScale: line.dynamics.effectiveWidthScale,
-            slantShear,
-            rng,
+          const isLastInWord = tIdx === word.tokens.length - 1;
+          const intraWordKernPx = isLastInWord ? 0 : style.letterSpacing * targetXHeightPx * 0.58;
+          const naturalAdvPx = drawW + lbPx + rbPx;
+          cursorPx += Math.max(targetXHeightPx * 0.2, naturalAdvPx + intraWordKernPx);
+        } else if (hasHandwrittenSymbolStroke(token.text)) {
+          previousEnd = null;
+          actualTokenBranches.push('procedural-symbol');
+          // Procedural handwritten pen-stroke symbol (Greek, math, physics, arrows, №, §, °, etc.)
+          const advPx = drawHandwrittenSymbolStroke(
+            ctx,
+            token.text,
+            cursorPx,
+            charYShift,
+            targetXHeightPx * charScaleJitter,
+            {
+              inkHex: style.inkColorHex,
+              alpha: charAlpha,
+              strokeWeight: style.strokeWeight * (options.isTableHeader ? 1.15 : 1.0),
+              widthScale: line.dynamics.effectiveWidthScale,
+              slantShear,
+              rng,
+            }
+          );
+          cursorPx += advPx + style.letterSpacing * targetXHeightPx * 0.25;
+        } else {
+          previousEnd = null;
+          actualTokenBranches.push('font');
+          // Live procedural cursive fallback with organic per-character variation & ink grain
+          const fontPx = targetXHeightPx * 1.62 * charScaleJitter;
+          const weight =
+            line.blockKind === 'heading1' ||
+            options.isTableHeader ||
+            style.strokeWeight > 1.18
+              ? 600
+              : 400;
+          ctx.save();
+          ctx.font = `${weight} ${fontPx.toFixed(1)}px ${baseFontFamily}`;
+          const measuredW =
+            ctx.measureText(token.text).width * line.dynamics.effectiveWidthScale;
+
+          ctx.translate(cursorPx, charYShift);
+          const charRot = ((rng() - 0.5) * 2.0 * Math.PI) / 180;
+          ctx.rotate(charRot);
+          ctx.transform(line.dynamics.effectiveWidthScale, 0, slantShear * 0.38, 1, 0, 0);
+
+          // Main ink fill
+          ctx.fillStyle = rgbaString(style.inkColorHex, charAlpha);
+          ctx.fillText(token.text, 0, 0);
+
+          // Ballpoint micro-double-stroke for genuine pen-pressure depth
+          if (style.strokeWeight >= 0.85 || options.isTableHeader) {
+            ctx.strokeStyle = rgbaString(
+              style.inkColorHex,
+              charAlpha * (options.isTableHeader ? 0.48 : 0.32)
+            );
+            ctx.lineWidth = Math.max(0.24, 0.1 * style.strokeWeight * pxPerMm);
+            ctx.strokeText(token.text, 0.04 * pxPerMm, 0.03 * pxPerMm);
           }
-        );
-        cursorPx += advPx + style.letterSpacing * targetXHeightPx * 0.25;
-      } else {
-        previousEnd = null;
-        actualTokenBranches.push('font');
-        // Live procedural cursive fallback with organic per-character variation & ink grain
-        const fontPx = targetXHeightPx * 1.62 * charScaleJitter;
-        const weight =
-          line.blockKind === 'heading1' ||
-          options.isTableHeader ||
-          style.strokeWeight > 1.18
-            ? 600
-            : 400;
-        ctx.save();
-        ctx.font = `${weight} ${fontPx.toFixed(1)}px ${baseFontFamily}`;
-        const measuredW =
-          ctx.measureText(token.text).width * line.dynamics.effectiveWidthScale;
 
-        ctx.translate(cursorPx, charYShift);
-        const charRot = ((rng() - 0.5) * 2.0 * Math.PI) / 180;
-        ctx.rotate(charRot);
-        ctx.transform(line.dynamics.effectiveWidthScale, 0, slantShear * 0.38, 1, 0, 0);
+          // Subtle cursive connector tick between consecutive Russian lowercase letters
+          if (
+            style.cursiveJoin > 0.35 &&
+            tIdx < word.tokens.length - 1 &&
+            /[а-яё]/.test(token.text) &&
+            /[а-яё]/.test(word.tokens[tIdx + 1].text) &&
+            rng() < style.cursiveJoin * 0.65
+          ) {
+            ctx.strokeStyle = rgbaString(style.inkColorHex, charAlpha * 0.5);
+            ctx.lineWidth = Math.max(0.32, 0.13 * pxPerMm);
+            ctx.beginPath();
+            ctx.moveTo(measuredW * 0.84, -targetXHeightPx * 0.16);
+            ctx.quadraticCurveTo(
+              measuredW * 0.96,
+              -targetXHeightPx * 0.04,
+              measuredW * 1.06,
+              -targetXHeightPx * 0.28
+            );
+            ctx.stroke();
+          }
 
-        // Main ink fill
-        ctx.fillStyle = rgbaString(style.inkColorHex, charAlpha);
-        ctx.fillText(token.text, 0, 0);
-
-        // Ballpoint micro-double-stroke for genuine pen-pressure depth
-        if (style.strokeWeight >= 0.85 || options.isTableHeader) {
-          ctx.strokeStyle = rgbaString(
-            style.inkColorHex,
-            charAlpha * (options.isTableHeader ? 0.48 : 0.32)
-          );
-          ctx.lineWidth = Math.max(0.24, 0.1 * style.strokeWeight * pxPerMm);
-          ctx.strokeText(token.text, 0.04 * pxPerMm, 0.03 * pxPerMm);
-        }
-
-        // Subtle cursive connector tick between consecutive Russian lowercase letters
-        if (
-          style.cursiveJoin > 0.35 &&
-          tIdx < word.tokens.length - 1 &&
-          /[а-яё]/.test(token.text) &&
-          /[а-яё]/.test(word.tokens[tIdx + 1].text) &&
-          rng() < style.cursiveJoin * 0.65
-        ) {
-          ctx.strokeStyle = rgbaString(style.inkColorHex, charAlpha * 0.5);
-          ctx.lineWidth = Math.max(0.32, 0.13 * pxPerMm);
-          ctx.beginPath();
-          ctx.moveTo(measuredW * 0.84, -targetXHeightPx * 0.16);
-          ctx.quadraticCurveTo(
-            measuredW * 0.96,
-            -targetXHeightPx * 0.04,
-            measuredW * 1.06,
-            -targetXHeightPx * 0.28
-          );
-          ctx.stroke();
-        }
-
-        ctx.restore();
-        cursorPx += measuredW + style.letterSpacing * targetXHeightPx * 0.4;
-      }
-    }
-
-    let invokedInk = false;
-    if (paths.length) {
-      invokedInk = true;
-      const route = plan(paths, style.cursiveJoin);
-      if (!ink(ctx, route, unit, style.inkColorHex)) {
-        // Bound offscreen memory for unusually long unbroken strings
-        for (const path of paths) {
-          ink(ctx, plan([path], 0), unit, style.inkColorHex);
+          ctx.restore();
+          cursorPx += measuredW + style.letterSpacing * targetXHeightPx * 0.4;
         }
       }
     }
+
+    const actualEndPx = wordXPx + Math.max(cursorPx, 0.25 * pxPerMm);
 
     if (options.onWordRendered) {
       options.onWordRendered({
@@ -762,12 +817,19 @@ function renderComposedLine(
         invokedInk,
         actualTokenBranches,
         appliedShiftsXHeight,
+        appliedGlyphIds: word.tokens.map((t) => t.glyph?.id ?? null),
+        wordOriginXMm: wordXPx / pxPerMm,
+        cursorEndXMm: actualEndPx / pxPerMm,
+        renderedInkRightMm: renderedInkRightMm ?? actualEndPx / pxPerMm,
+        maxRightMm:
+          typeof options.maxRightPx === 'number'
+            ? options.maxRightPx / pxPerMm
+            : line.maxRightMm,
       });
     }
 
     ctx.restore();
 
-    const actualEndPx = wordXPx + Math.max(cursorPx, 2);
     prevWordEndPx = actualEndPx;
     headingEndPx = Math.max(headingEndPx, actualEndPx);
 
@@ -939,10 +1001,11 @@ function renderHandwrittenTable(
       ctx.clip();
 
       for (const cellLine of cell.lines) {
+        const lineMaxRightPx = (cellLine.maxRightMm ?? cell.xMm + cell.widthMm - 1.0) * pxPerMm;
         renderComposedLine(ctx, cellLine, page, bank, pxPerMm, baseFontFamily, rng, {
           inTableCell: true,
           isTableHeader: row.isHeader,
-          maxRightPx: cellMaxRightPx,
+          maxRightPx: lineMaxRightPx,
           lineStep: 4.6,
           enableCodexEngine,
           onWordRendered,

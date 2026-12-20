@@ -22,13 +22,18 @@ import {
 } from './handPhysics';
 
 import { supported } from '../ink-renderer/penMotion.js';
-import { optimizeWordTrajectorySpacing } from '../ink-renderer/trajectorySpacing';
+import {
+  optimizeWordTrajectorySpacing,
+  type TrajectoryTokenPlacement,
+} from '../ink-renderer/trajectorySpacing';
 
 export interface PlacedWord {
   text: string;
   style: InlineSpanStyle;
   xMm: number;
   widthMm: number;
+  /** Physical rightmost ink offset from xMm in mm (distinct from cursor advance widthMm) */
+  inkRightExtentMm?: number;
   tokens: MatchedToken[];
   dynamics: WordHandDynamics;
   isSyntheticStrike?: boolean;
@@ -36,6 +41,8 @@ export interface PlacedWord {
   attachedToPrev?: boolean;
   /** Finalized per-token extra trajectory spacing in xHeight units (index 0 is always 0; saved even when all zeros) */
   trajectoryPairShifts?: number[];
+  /** Finalized per-token deterministic placement jitter shared verbatim with sheetRenderer */
+  trajectoryTokenPlans?: TrajectoryTokenPlacement[];
   /** Diagnostic flag when a loop/stroke collision could not be resolved within available width / locked forms */
   trajectoryUnresolvedConflict?: boolean;
 }
@@ -143,14 +150,43 @@ export function estimateTokenWidthMm(
   return Math.max(0.8, (sum * xHeightMm + spacingExtra) * widthScale);
 }
 
-function getWordSizeFactor(spanStyle: InlineSpanStyle, blockKind: BlockKind): number {
-  return blockKind === 'heading1'
+function getWordSizeFactor(
+  spanStyle: InlineSpanStyle,
+  blockKind: BlockKind,
+  inTableCell = false
+): number {
+  return !inTableCell && blockKind === 'heading1'
     ? 1.18
-    : blockKind === 'heading2'
+    : !inTableCell && blockKind === 'heading2'
       ? 1.08
       : spanStyle === 'sup' || spanStyle === 'sub'
         ? 0.68
         : 1.0;
+}
+
+function sampleTrajectoryTokenPlans(
+  count: number,
+  wordInkOpacity: number,
+  rng: () => number
+): TrajectoryTokenPlacement[] {
+  const out: TrajectoryTokenPlacement[] = [];
+  for (let i = 0; i < count; i++) {
+    const alpha = Math.max(0.52, Math.min(1, wordInkOpacity * (0.93 + rng() * 0.12)));
+    const scaleJitter = 0.985 + rng() * 0.03;
+    const yShiftMm = (rng() - 0.5) * 0.08;
+    const extraTiltRad = ((rng() - 0.5) * 0.9 * Math.PI) / 180;
+    out.push({ scaleJitter, yShiftMm, extraTiltRad, alpha });
+  }
+  return out;
+}
+
+function hashTextForSeed(text: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
 }
 
 function estimateWordWidthMm(
@@ -159,9 +195,10 @@ function estimateWordWidthMm(
   widthScale: number,
   letterSpacing: number,
   spanStyle: InlineSpanStyle,
-  blockKind: BlockKind
+  blockKind: BlockKind,
+  inTableCell = false
 ): number {
-  const sizeFactor = getWordSizeFactor(spanStyle, blockKind);
+  const sizeFactor = getWordSizeFactor(spanStyle, blockKind, inTableCell);
 
   let width = 0;
   for (let i = 0; i < tokens.length; i++) {
@@ -171,6 +208,19 @@ function estimateWordWidthMm(
     }
   }
   return width;
+}
+
+interface MeasuredWordPlan {
+  /** Cursor advance width in mm (used to advance cursorX for the next word) */
+  widthMm: number;
+  /** Physical rightmost ink edge from word origin in mm (used for right-margin fit checks) */
+  inkRightExtentMm: number;
+  /** True when the physical ink right edge fits within maxWidthBudgetMm */
+  fitsRightBound: boolean;
+  tokens: MatchedToken[];
+  trajectoryPairShifts?: number[];
+  trajectoryTokenPlans?: TrajectoryTokenPlacement[];
+  trajectoryUnresolvedConflict?: boolean;
 }
 
 function measureWordWithTrajectorySpacing(params: {
@@ -183,15 +233,14 @@ function measureWordWithTrajectorySpacing(params: {
   lineStepMm: number;
   spanStyle: InlineSpanStyle;
   blockKind: BlockKind;
+  inTableCell?: boolean;
+  wordScale?: number;
+  exactTiltDeg?: number;
+  tokenPlans?: TrajectoryTokenPlacement[];
   maxWidthBudgetMm?: number;
   maxTiltDeg?: number;
   lockedChars?: ReadonlySet<string>;
-}): {
-  widthMm: number;
-  tokens: MatchedToken[];
-  trajectoryPairShifts?: number[];
-  trajectoryUnresolvedConflict?: boolean;
-} {
+}): MeasuredWordPlan {
   const {
     tokens,
     bank,
@@ -202,6 +251,10 @@ function measureWordWithTrajectorySpacing(params: {
     lineStepMm,
     spanStyle,
     blockKind,
+    inTableCell = false,
+    wordScale = 1.0,
+    exactTiltDeg,
+    tokenPlans,
     maxWidthBudgetMm,
     maxTiltDeg,
     lockedChars,
@@ -213,44 +266,46 @@ function measureWordWithTrajectorySpacing(params: {
     widthScale,
     letterSpacing,
     spanStyle,
-    blockKind
+    blockKind,
+    inTableCell
   );
+  const baseFits =
+    typeof maxWidthBudgetMm !== 'number' ||
+    !Number.isFinite(maxWidthBudgetMm) ||
+    baseWidthMm <= maxWidthBudgetMm + 1e-6;
+
   if (!enableCodexEngine || bank.useTrajectories === false || tokens.length === 0) {
-    return { widthMm: baseWidthMm, tokens };
+    return {
+      widthMm: baseWidthMm,
+      inkRightExtentMm: baseWidthMm,
+      fitsRightBound: baseFits,
+      tokens,
+    };
   }
 
   const allTrajectoriesSupported = tokens.every((t) => Boolean(t.glyph && supported(t.glyph)));
   if (!allTrajectoriesSupported) {
-    return { widthMm: baseWidthMm, tokens };
-  }
-
-  // Always return a finalized trajectoryPairShifts plan (including all zeros) for trajectory words
-  // so screen preview, PDF export, and duplex never re-run unconstrained optimization.
-  if (bank.style.cursiveJoin <= 0 || tokens.length < 2) {
     return {
       widthMm: baseWidthMm,
+      inkRightExtentMm: baseWidthMm,
+      fitsRightBound: baseFits,
       tokens,
-      trajectoryPairShifts: new Array<number>(tokens.length).fill(0),
     };
   }
 
-  const effectiveXHeightMm = xHeightMm * getWordSizeFactor(spanStyle, blockKind);
-  const unitMm = Math.max(0.5, effectiveXHeightMm * widthScale);
-  const maxExtraXHeight =
-    typeof maxWidthBudgetMm === 'number' && Number.isFinite(maxWidthBudgetMm)
-      ? Math.max(0, (maxWidthBudgetMm - baseWidthMm) / unitMm)
-      : undefined;
-
+  const baseXHeightMm = xHeightMm * getWordSizeFactor(spanStyle, blockKind, inTableCell);
   const spacing = optimizeWordTrajectorySpacing({
     tokens,
     bank,
     enableCodexEngine,
-    xHeightMm: effectiveXHeightMm,
+    xHeightMm: baseXHeightMm,
     widthScale,
     letterSpacing,
     lineStepMm,
-    maxExtraXHeight,
+    wordScale,
+    tokenPlans,
     maxRightExtentMm: maxWidthBudgetMm,
+    exactTiltDeg,
     maxTiltDeg,
     lockedChars,
   });
@@ -262,22 +317,13 @@ function measureWordWithTrajectorySpacing(params: {
         )
       : tokens;
 
-  const resolvedBaseWidthMm =
-    spacing.replacedTokenIndices.length > 0
-      ? estimateWordWidthMm(
-          resolvedTokens,
-          xHeightMm,
-          widthScale,
-          letterSpacing,
-          spanStyle,
-          blockKind
-        )
-      : baseWidthMm;
-
   return {
-    widthMm: resolvedBaseWidthMm + spacing.shiftExtraXHeight * unitMm,
+    widthMm: spacing.cursorAdvanceMm,
+    inkRightExtentMm: spacing.renderedRightExtentMm,
+    fitsRightBound: spacing.fitsRightBound,
     tokens: resolvedTokens,
     trajectoryPairShifts: spacing.shiftsXHeight,
+    trajectoryTokenPlans: tokenPlans,
     ...(spacing.unresolvedConflict ? { trajectoryUnresolvedConflict: true } : {}),
   };
 }
@@ -330,6 +376,10 @@ interface RawAtom {
   style: InlineSpanStyle;
   isSpace: boolean;
   attachedToPrev?: boolean;
+  /** Optional pinned dynamics/tokens/tokenPlans when a hyphenated first half was already verified for fit */
+  pinnedDynamics?: WordHandDynamics;
+  pinnedTokens?: MatchedToken[];
+  pinnedTokenPlans?: TrajectoryTokenPlacement[];
 }
 
 // Long names, URLs and uninterrupted character sequences must not cross a margin.
@@ -337,15 +387,26 @@ function wrapOversizedAtom(queue: RawAtom[], width: number, available: number): 
   const next = queue[0];
   const chars = Array.from(next.text);
   if (width <= available || chars.length < 2) return false;
+  const safeAvail = Math.max(0.1, available);
   const cut = Math.max(
     1,
-    Math.min(chars.length - 1, Math.floor(((chars.length * available) / width) * 0.96))
+    Math.min(chars.length - 1, Math.floor(((chars.length * safeAvail) / width) * 0.96))
   );
   queue.splice(
     0,
     1,
-    { ...next, text: chars.slice(0, cut).join('') },
-    { ...next, text: chars.slice(cut).join(''), attachedToPrev: false }
+    {
+      text: chars.slice(0, cut).join(''),
+      style: next.style,
+      isSpace: false,
+      attachedToPrev: next.attachedToPrev,
+    },
+    {
+      text: chars.slice(cut).join(''),
+      style: next.style,
+      isSpace: false,
+      attachedToPrev: false,
+    }
   );
   return true;
 }
@@ -494,7 +555,11 @@ export function composeHandwrittenDocument(
         rng
       );
       const startX = cellLeftMm + padXMm + lineDyn.leftJitterMm * 0.25;
+      const cellMaxRightMm = Math.min(startX + availW, cellLeftMm + cellWidthMm - 1.0);
+      const cellMinWordGapMm =
+        cellXHeight * Math.max(0.55, style.wordSpacing * 0.58);
       let cursorX = startX;
+      let prevWordAdvanceEndMm = -1;
       const placedWords: PlacedWord[] = [];
 
       while (queue.length > 0) {
@@ -512,9 +577,31 @@ export function composeHandwrittenDocument(
           continue;
         }
 
-        const matchedTokens = matchWordToGlyphs(next.text, index, lastUsedIdByKey, rng);
-        const remMm = startX + availW - cursorX;
-        const cellMaxTiltDeg = Math.abs(lineDyn.lineSlopeDeg * 0.45) + style.wordTiltJitterDeg * 0.55 + 0.6;
+        const wordStartXMm =
+          prevWordAdvanceEndMm < 0
+            ? cursorX
+            : next.attachedToPrev
+              ? prevWordAdvanceEndMm + 0.15
+              : Math.max(cursorX, prevWordAdvanceEndMm + cellMinWordGapMm);
+        const remMm = cellMaxRightMm - wordStartXMm;
+        const xProg = Math.min(1, Math.max(0, (wordStartXMm - startX) / availW));
+        const wordDyn = next.pinnedDynamics ?? computeWordDynamics(xProg, next.text, lineDyn, style, rng);
+        // Keep table cells neat — disable accidental synthetic slips inside tight columns
+        wordDyn.crossedOutPrefix = undefined;
+
+        const matchedTokens =
+          next.pinnedTokens ?? matchWordToGlyphs(next.text, index, lastUsedIdByKey, rng);
+        const isCellTrajectory =
+          enableCodexEngine &&
+          bank.useTrajectories !== false &&
+          matchedTokens.length > 0 &&
+          matchedTokens.every((t) => Boolean(t.glyph && supported(t.glyph)));
+        const cellTokenPlans = isCellTrajectory
+          ? next.pinnedTokenPlans && next.pinnedTokenPlans.length === matchedTokens.length
+            ? next.pinnedTokenPlans
+            : sampleTrajectoryTokenPlans(matchedTokens.length, wordDyn.inkOpacity, rng)
+          : undefined;
+        const cellWordTiltDeg = wordDyn.tiltDeg * 0.55;
         const measuredCell = measureWordWithTrajectorySpacing({
           tokens: matchedTokens,
           bank,
@@ -525,22 +612,44 @@ export function composeHandwrittenDocument(
           lineStepMm: 4.6,
           spanStyle: next.style,
           blockKind: cellBlockKind,
+          inTableCell: true,
+          wordScale: wordDyn.scaleJitter,
+          exactTiltDeg: cellWordTiltDeg,
+          tokenPlans: cellTokenPlans,
           maxWidthBudgetMm: remMm,
-          maxTiltDeg: cellMaxTiltDeg,
           lockedChars,
         });
         const wordW = measuredCell.widthMm;
+        const cellFitW = Math.max(wordW, measuredCell.inkRightExtentMm);
+        const cellExceeds = !measuredCell.fitsRightBound || cellFitW > remMm + 1e-6;
 
-        if (!placedWords.length && wordW > remMm && wrapOversizedAtom(queue, wordW, remMm)) {
+        if (!placedWords.length && cellExceeds && wrapOversizedAtom(queue, cellFitW, remMm)) {
           continue;
         }
-        if (wordW > remMm && placedWords.length > 0) {
+        if (cellExceeds && placedWords.length > 0) {
           if (remMm >= 11 && next.style === 'normal') {
+            const splitDynamics: WordHandDynamics = { ...wordDyn, crossedOutPrefix: undefined };
+            const verifiedCandidates = new Map<
+              string,
+              { tokens: MatchedToken[]; plans?: TrajectoryTokenPlacement[] }
+            >();
             const split = splitRussianWordForWidth(
               next.text,
               (candidate) => {
                 const ct = matchWordToGlyphs(candidate, index, new Map(lastUsedIdByKey), () => 0.5);
-                return measureWordWithTrajectorySpacing({
+                const candIsTraj =
+                  enableCodexEngine &&
+                  bank.useTrajectories !== false &&
+                  ct.length > 0 &&
+                  ct.every((t) => Boolean(t.glyph && supported(t.glyph)));
+                const candPlans = candIsTraj
+                  ? sampleTrajectoryTokenPlans(
+                      ct.length,
+                      splitDynamics.inkOpacity,
+                      createSeededRandom(seed ^ hashTextForSeed(candidate))
+                    )
+                  : undefined;
+                const candMeasured = measureWordWithTrajectorySpacing({
                   tokens: ct,
                   bank,
                   enableCodexEngine,
@@ -550,18 +659,35 @@ export function composeHandwrittenDocument(
                   lineStepMm: 4.6,
                   spanStyle: next.style,
                   blockKind: cellBlockKind,
+                  inTableCell: true,
+                  wordScale: splitDynamics.scaleJitter,
+                  exactTiltDeg: cellWordTiltDeg,
+                  tokenPlans: candPlans,
                   maxWidthBudgetMm: remMm,
-                  maxTiltDeg: cellMaxTiltDeg,
                   lockedChars,
-                }).widthMm;
+                });
+                if (!candMeasured.fitsRightBound) return Infinity;
+                const candFit = Math.max(candMeasured.widthMm, candMeasured.inkRightExtentMm);
+                if (candFit <= remMm + 1e-6) {
+                  verifiedCandidates.set(candidate, { tokens: ct, plans: candPlans });
+                }
+                return candFit;
               },
               remMm
             );
             if (split) {
+              const verified = verifiedCandidates.get(split[0]);
               stats.hyphenatedWords++;
               queue.shift();
               queue.unshift({ text: split[1], style: next.style, isSpace: false });
-              queue.unshift({ text: split[0], style: next.style, isSpace: false });
+              queue.unshift({
+                text: split[0],
+                style: next.style,
+                isSpace: false,
+                pinnedDynamics: splitDynamics,
+                pinnedTokens: verified?.tokens,
+                pinnedTokenPlans: verified?.plans,
+              });
               continue;
             }
           }
@@ -569,10 +695,6 @@ export function composeHandwrittenDocument(
         }
 
         queue.shift();
-        const xProg = Math.min(1, Math.max(0, (cursorX - startX) / availW));
-        const wordDyn = computeWordDynamics(xProg, next.text, lineDyn, style, rng);
-        // Keep table cells neat — disable accidental synthetic slips inside tight columns
-        wordDyn.crossedOutPrefix = undefined;
 
         const finalCellTokens = measuredCell.tokens;
         if (!next.attachedToPrev) stats.totalWords++;
@@ -591,19 +713,24 @@ export function composeHandwrittenDocument(
         placedWords.push({
           text: next.text,
           style: next.style,
-          xMm: cursorX,
+          xMm: wordStartXMm,
           widthMm: wordW,
+          inkRightExtentMm: measuredCell.inkRightExtentMm,
           tokens: finalCellTokens,
           dynamics: wordDyn,
           attachedToPrev: next.attachedToPrev && placedWords.length > 0,
           ...(measuredCell.trajectoryPairShifts
             ? { trajectoryPairShifts: measuredCell.trajectoryPairShifts }
             : {}),
+          ...(measuredCell.trajectoryTokenPlans
+            ? { trajectoryTokenPlans: measuredCell.trajectoryTokenPlans }
+            : {}),
           ...(measuredCell.trajectoryUnresolvedConflict
             ? { trajectoryUnresolvedConflict: true }
             : {}),
         });
-        cursorX += wordW;
+        prevWordAdvanceEndMm = wordStartXMm + wordW;
+        cursorX = prevWordAdvanceEndMm;
       }
 
       outLines.push({
@@ -611,7 +738,7 @@ export function composeHandwrittenDocument(
         blockKind: cellBlockKind,
         baselineYMm: firstBaselineYMm + localLine * cellLineStepMm,
         leftXMm: startX,
-        maxRightMm: cellLeftMm + cellWidthMm - 1.0,
+        maxRightMm: cellMaxRightMm,
         words: placedWords,
         dynamics: {
           ...lineDyn,
@@ -829,7 +956,11 @@ export function composeHandwrittenDocument(
         paper.widthMm - currentGeo.rightMarginMm + lineDyn.rightDriftMm;
       const availableWidthMm = Math.max(25, maxLineRightMm - lineStartMm);
 
+      const lineLimitRightMm = lineStartMm + availableWidthMm;
+      const lineMinWordGapMm =
+        style.xHeightMm * Math.max(0.55, style.wordSpacing * 0.72);
       let cursorX = lineStartMm;
+      let prevWordAdvanceEndMm = -1;
       const placedWords: PlacedWord[] = [];
 
       while (queue.length > 0) {
@@ -847,10 +978,30 @@ export function composeHandwrittenDocument(
           continue;
         }
 
-        const matchedTokens = matchWordToGlyphs(next.text, index, lastUsedIdByKey, rng);
-        const remainingMm = lineStartMm + availableWidthMm - cursorX;
-        const lineMaxTiltDeg = Math.abs(lineDyn.lineSlopeDeg) + style.wordTiltJitterDeg + 0.6;
-        const measuredLine = measureWordWithTrajectorySpacing({
+        const wordStartXMm =
+          prevWordAdvanceEndMm < 0
+            ? cursorX
+            : next.attachedToPrev
+              ? prevWordAdvanceEndMm + 0.15
+              : Math.max(cursorX, prevWordAdvanceEndMm + lineMinWordGapMm);
+        const remainingMm = lineLimitRightMm - wordStartXMm;
+        const xProgress = Math.min(1, Math.max(0, (wordStartXMm - lineStartMm) / availableWidthMm));
+        const wordDyn = next.pinnedDynamics ?? computeWordDynamics(xProgress, next.text, lineDyn, style, rng);
+
+        const matchedTokens =
+          next.pinnedTokens ?? matchWordToGlyphs(next.text, index, lastUsedIdByKey, rng);
+        const isLineTrajectory =
+          enableCodexEngine &&
+          bank.useTrajectories !== false &&
+          matchedTokens.length > 0 &&
+          matchedTokens.every((t) => Boolean(t.glyph && supported(t.glyph)));
+        const lineTokenPlans = isLineTrajectory
+          ? next.pinnedTokenPlans && next.pinnedTokenPlans.length === matchedTokens.length
+            ? next.pinnedTokenPlans
+            : sampleTrajectoryTokenPlans(matchedTokens.length, wordDyn.inkOpacity, rng)
+          : undefined;
+
+        let measuredLine = measureWordWithTrajectorySpacing({
           tokens: matchedTokens,
           bank,
           enableCodexEngine,
@@ -860,22 +1011,32 @@ export function composeHandwrittenDocument(
           lineStepMm,
           spanStyle: next.style,
           blockKind: block.kind,
+          inTableCell: false,
+          wordScale: wordDyn.scaleJitter,
+          exactTiltDeg: wordDyn.tiltDeg,
+          tokenPlans: lineTokenPlans,
           maxWidthBudgetMm: remainingMm,
-          maxTiltDeg: lineMaxTiltDeg,
           lockedChars,
         });
-        const wordWidthMm = measuredLine.widthMm;
+        let wordWidthMm = measuredLine.widthMm;
+        const lineFitW = Math.max(wordWidthMm, measuredLine.inkRightExtentMm);
+        const lineExceeds = !measuredLine.fitsRightBound || lineFitW > remainingMm + 1e-6;
 
         if (
           !placedWords.length &&
-          wordWidthMm > remainingMm &&
-          wrapOversizedAtom(queue, wordWidthMm, remainingMm)
+          lineExceeds &&
+          wrapOversizedAtom(queue, lineFitW, remainingMm)
         ) {
           continue;
         }
-        if (wordWidthMm > remainingMm && placedWords.length > 0) {
+        if (lineExceeds && placedWords.length > 0) {
           // Try Russian syllabic hyphenation if enough space (> 14 mm)
           if (remainingMm >= 14 && next.style === 'normal') {
+            const splitDynamics: WordHandDynamics = { ...wordDyn, crossedOutPrefix: undefined };
+            const verifiedCandidates = new Map<
+              string,
+              { tokens: MatchedToken[]; plans?: TrajectoryTokenPlacement[] }
+            >();
             const split = splitRussianWordForWidth(
               next.text,
               (candidate) => {
@@ -885,7 +1046,19 @@ export function composeHandwrittenDocument(
                   new Map(lastUsedIdByKey),
                   () => 0.5
                 );
-                return measureWordWithTrajectorySpacing({
+                const candIsTraj =
+                  enableCodexEngine &&
+                  bank.useTrajectories !== false &&
+                  candidateTokens.length > 0 &&
+                  candidateTokens.every((t) => Boolean(t.glyph && supported(t.glyph)));
+                const candPlans = candIsTraj
+                  ? sampleTrajectoryTokenPlans(
+                      candidateTokens.length,
+                      splitDynamics.inkOpacity,
+                      createSeededRandom(seed ^ hashTextForSeed(candidate))
+                    )
+                  : undefined;
+                const candMeasured = measureWordWithTrajectorySpacing({
                   tokens: candidateTokens,
                   bank,
                   enableCodexEngine,
@@ -895,20 +1068,37 @@ export function composeHandwrittenDocument(
                   lineStepMm,
                   spanStyle: next.style,
                   blockKind: block.kind,
+                  inTableCell: false,
+                  wordScale: splitDynamics.scaleJitter,
+                  exactTiltDeg: splitDynamics.tiltDeg,
+                  tokenPlans: candPlans,
                   maxWidthBudgetMm: remainingMm,
-                  maxTiltDeg: lineMaxTiltDeg,
                   lockedChars,
-                }).widthMm;
+                });
+                if (!candMeasured.fitsRightBound) return Infinity;
+                const candFit = Math.max(candMeasured.widthMm, candMeasured.inkRightExtentMm);
+                if (candFit <= remainingMm + 1e-6) {
+                  verifiedCandidates.set(candidate, { tokens: candidateTokens, plans: candPlans });
+                }
+                return candFit;
               },
               remainingMm
             );
 
             if (split) {
               const [firstHalf, secondHalf] = split;
+              const verified = verifiedCandidates.get(firstHalf);
               stats.hyphenatedWords++;
               queue.shift();
               queue.unshift({ text: secondHalf, style: next.style, isSpace: false });
-              queue.unshift({ text: firstHalf, style: next.style, isSpace: false });
+              queue.unshift({
+                text: firstHalf,
+                style: next.style,
+                isSpace: false,
+                pinnedDynamics: splitDynamics,
+                pinnedTokens: verified?.tokens,
+                pinnedTokenPlans: verified?.plans,
+              });
               continue;
             }
           }
@@ -916,14 +1106,14 @@ export function composeHandwrittenDocument(
         }
 
         queue.shift();
-        const xProgress = Math.min(1, Math.max(0, (cursorX - lineStartMm) / availableWidthMm));
-        const wordDyn = computeWordDynamics(xProgress, next.text, lineDyn, style, rng);
+        let placedWordXMm = wordStartXMm;
 
-        // Optional crossed-out false start right before the word if it fits
+        // Optional crossed-out false start right before the word — ONLY emit if BOTH
+        // the crossed-out prefix AND the shifted main word fit strictly within lineLimitRightMm!
         if (
           !next.attachedToPrev &&
           wordDyn.crossedOutPrefix &&
-          remainingMm > wordWidthMm + 16
+          remainingMm > lineFitW + 16
         ) {
           const slipTokens = matchWordToGlyphs(
             wordDyn.crossedOutPrefix,
@@ -931,7 +1121,16 @@ export function composeHandwrittenDocument(
             lastUsedIdByKey,
             rng
           );
-          const slipBudgetMm = Math.max(0, remainingMm - wordWidthMm - style.xHeightMm * 0.95);
+          const slipDynamics: WordHandDynamics = { ...wordDyn, crossedOutPrefix: undefined };
+          const slipIsTraj =
+            enableCodexEngine &&
+            bank.useTrajectories !== false &&
+            slipTokens.length > 0 &&
+            slipTokens.every((t) => Boolean(t.glyph && supported(t.glyph)));
+          const slipTokenPlans = slipIsTraj
+            ? sampleTrajectoryTokenPlans(slipTokens.length, slipDynamics.inkOpacity, rng)
+            : undefined;
+          const slipBudgetMm = Math.max(0, remainingMm - lineFitW - style.xHeightMm * 0.95);
           const slipMeasured = measureWordWithTrajectorySpacing({
             tokens: slipTokens,
             bank,
@@ -942,27 +1141,68 @@ export function composeHandwrittenDocument(
             lineStepMm,
             spanStyle: 'strike',
             blockKind: block.kind,
+            inTableCell: false,
+            wordScale: slipDynamics.scaleJitter,
+            exactTiltDeg: slipDynamics.tiltDeg,
+            tokenPlans: slipTokenPlans,
             maxWidthBudgetMm: slipBudgetMm,
-            maxTiltDeg: lineMaxTiltDeg,
             lockedChars,
           });
           const slipWidth = slipMeasured.widthMm;
-          placedWords.push({
-            text: wordDyn.crossedOutPrefix,
-            style: 'strike',
-            xMm: cursorX,
-            widthMm: slipWidth,
-            tokens: slipMeasured.tokens,
-            dynamics: { ...wordDyn, crossedOutPrefix: undefined },
-            isSyntheticStrike: true,
-            ...(slipMeasured.trajectoryPairShifts
-              ? { trajectoryPairShifts: slipMeasured.trajectoryPairShifts }
-              : {}),
-            ...(slipMeasured.trajectoryUnresolvedConflict
-              ? { trajectoryUnresolvedConflict: true }
-              : {}),
+          const postSlipStartXMm = Math.max(
+            wordStartXMm + slipWidth + style.xHeightMm * 0.95,
+            wordStartXMm + slipWidth + lineMinWordGapMm
+          );
+          const postSlipRemMm = lineLimitRightMm - postSlipStartXMm;
+          const postSlipMainMeasured = measureWordWithTrajectorySpacing({
+            tokens: matchedTokens,
+            bank,
+            enableCodexEngine,
+            xHeightMm: style.xHeightMm,
+            widthScale: lineDyn.effectiveWidthScale,
+            letterSpacing: style.letterSpacing,
+            lineStepMm,
+            spanStyle: next.style,
+            blockKind: block.kind,
+            inTableCell: false,
+            wordScale: wordDyn.scaleJitter,
+            exactTiltDeg: wordDyn.tiltDeg,
+            tokenPlans: lineTokenPlans,
+            maxWidthBudgetMm: postSlipRemMm,
+            lockedChars,
           });
-          cursorX += slipWidth + style.xHeightMm * 0.95;
+
+          if (
+            slipMeasured.fitsRightBound &&
+            postSlipMainMeasured.fitsRightBound &&
+            Math.max(postSlipMainMeasured.widthMm, postSlipMainMeasured.inkRightExtentMm) <=
+              postSlipRemMm + 1e-6
+          ) {
+            placedWords.push({
+              text: wordDyn.crossedOutPrefix,
+              style: 'strike',
+              xMm: wordStartXMm,
+              widthMm: slipWidth,
+              inkRightExtentMm: slipMeasured.inkRightExtentMm,
+              tokens: slipMeasured.tokens,
+              dynamics: slipDynamics,
+              isSyntheticStrike: true,
+              ...(slipMeasured.trajectoryPairShifts
+                ? { trajectoryPairShifts: slipMeasured.trajectoryPairShifts }
+                : {}),
+              ...(slipMeasured.trajectoryTokenPlans
+                ? { trajectoryTokenPlans: slipMeasured.trajectoryTokenPlans }
+                : {}),
+              ...(slipMeasured.trajectoryUnresolvedConflict
+                ? { trajectoryUnresolvedConflict: true }
+                : {}),
+            });
+            placedWordXMm = postSlipStartXMm;
+            measuredLine = postSlipMainMeasured;
+            wordWidthMm = postSlipMainMeasured.widthMm;
+          } else {
+            wordDyn.crossedOutPrefix = undefined;
+          }
         }
 
         // Update coverage & realism stats
@@ -983,19 +1223,24 @@ export function composeHandwrittenDocument(
         placedWords.push({
           text: next.text,
           style: next.style,
-          xMm: cursorX,
+          xMm: placedWordXMm,
           widthMm: wordWidthMm,
+          inkRightExtentMm: measuredLine.inkRightExtentMm,
           tokens: finalLineTokens,
           dynamics: wordDyn,
           attachedToPrev: next.attachedToPrev && placedWords.length > 0,
           ...(measuredLine.trajectoryPairShifts
             ? { trajectoryPairShifts: measuredLine.trajectoryPairShifts }
             : {}),
+          ...(measuredLine.trajectoryTokenPlans
+            ? { trajectoryTokenPlans: measuredLine.trajectoryTokenPlans }
+            : {}),
           ...(measuredLine.trajectoryUnresolvedConflict
             ? { trajectoryUnresolvedConflict: true }
             : {}),
         });
-        cursorX += wordWidthMm;
+        prevWordAdvanceEndMm = placedWordXMm + wordWidthMm;
+        cursorX = prevWordAdvanceEndMm;
       }
 
       currentLines.push({
@@ -1003,7 +1248,7 @@ export function composeHandwrittenDocument(
         blockKind: block.kind,
         baselineYMm: paper.marginTopMm + lineIdx * lineStepMm,
         leftXMm: lineStartMm,
-        maxRightMm: lineStartMm + availableWidthMm,
+        maxRightMm: lineLimitRightMm,
         marker: isFirstLineOfBlock ? block.marker : undefined,
         marginNote: isFirstLineOfBlock ? block.marginNote : undefined,
         words: placedWords,

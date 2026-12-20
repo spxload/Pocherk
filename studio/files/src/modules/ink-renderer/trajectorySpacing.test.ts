@@ -4,7 +4,7 @@ import { createDefaultHandwritingBank } from '../handwriting-bank/defaultProfile
 import type { GlyphSample, HandwritingBank, MatchedToken } from '../handwriting-bank/types';
 import { composeHandwrittenDocument } from '../layout-engine/pageComposer';
 import { getPaperPreset } from '../layout-engine/paperPresets';
-import { applyChoices } from '../handwriting-bank/variants';
+import { applyChoices, getLockedChars } from '../handwriting-bank/variants';
 import { place } from './penMotion.js';
 import {
   computePlacedWordRightExtentMm,
@@ -935,4 +935,433 @@ test('layout persists zero-array trajectoryPairShifts, respects physical right e
     doc2.pages.map((p) => p.lines.map((l) => l.words.map((w) => w.trajectoryPairShifts)))
   );
 });
+
+test('Review #04 control example (5.15mm vs 5.05mm), single glyph, cache tightening on zero shift, overhang vs advance, narrower alternative, and cursiveJoin=0', () => {
+  // Exact Review #04 control example:
+  // two 40px glyphs, refXHeightPx=40, xHeightMm=2.5, widthScale=1, zero bearings/kerning,
+  // last stroke x=38px + radius=2px => 40px, wordScale=1.03 => 80 * (2.5*1.03/40) = 5.15 mm!
+  const exact40Stroke = interpolateStroke(
+    [
+      [16, 140],
+      [80, 128],
+      [112, 152],
+      [152, 140], // 152/4 = 38px, radius 8/4 = 2px => right ink edge = 40px exact
+    ],
+    8,
+    230
+  );
+  const gA = makeSyntheticGlyph('ctrl-a', 'а', [exact40Stroke], {
+    width: 40,
+    height: 56,
+    baselineRatio: 0.75,
+    leftBearing: 0,
+    rightBearing: 0,
+  });
+  const gB = makeSyntheticGlyph('ctrl-b', 'б', [exact40Stroke], {
+    width: 40,
+    height: 56,
+    baselineRatio: 0.75,
+    leftBearing: 0,
+    rightBearing: 0,
+  });
+
+  const bankCtrl = makeBank([gA, gB], {
+    cursiveJoin: 0.85,
+    letterSpacing: 0,
+    xHeightMm: 2.5,
+  });
+  const exactTokenPlans = [
+    { scaleJitter: 1, yShiftMm: 0, extraTiltRad: 0, alpha: 1 },
+    { scaleJitter: 1, yShiftMm: 0, extraTiltRad: 0, alpha: 1 },
+  ];
+
+  // 1. Cache tightening order: 5.20mm (fits, zero shift) THEN 5.05mm (MUST NOT fit!)
+  const fits520 = optimizeWordTrajectorySpacing({
+    tokens: tokensFromGlyphs([gA, gB]),
+    bank: bankCtrl,
+    enableCodexEngine: true,
+    xHeightMm: 2.5,
+    widthScale: 1.0,
+    letterSpacing: 0,
+    lineStepMm: 5.0,
+    wordScale: 1.03,
+    exactTiltDeg: 0,
+    tokenPlans: exactTokenPlans,
+    maxRightExtentMm: 5.2,
+  });
+  assert.ok(Math.abs(fits520.cursorAdvanceMm - 5.15) < 1e-6, `Expected 5.15mm advance, got ${fits520.cursorAdvanceMm}`);
+  assert.ok(Math.abs(fits520.renderedRightExtentMm - 5.15) < 1e-6, `Expected 5.15mm ink right, got ${fits520.renderedRightExtentMm}`);
+  assert.equal(fits520.fitsRightBound, true);
+  assert.equal(fits520.totalExtraXHeight, 0);
+
+  const fails505 = optimizeWordTrajectorySpacing({
+    tokens: tokensFromGlyphs([gA, gB]),
+    bank: bankCtrl,
+    enableCodexEngine: true,
+    xHeightMm: 2.5,
+    widthScale: 1.0,
+    letterSpacing: 0,
+    lineStepMm: 5.0,
+    wordScale: 1.03,
+    exactTiltDeg: 0,
+    tokenPlans: exactTokenPlans,
+    maxRightExtentMm: 5.05,
+  });
+  assert.ok(Math.abs(fails505.cursorAdvanceMm - 5.15) < 1e-6);
+  assert.ok(Math.abs(fails505.renderedRightExtentMm - 5.15) < 1e-6);
+  assert.equal(fails505.fitsRightBound, false, '5.15mm word MUST NOT fit in 5.05mm even after 5.20mm cache hit');
+
+  // 2. Zero cursiveJoin: keeps zero shifts AND still reports exact 5.15mm overflow vs 5.05mm
+  const bankNoJoin = makeBank([gA, gB], { cursiveJoin: 0, letterSpacing: 0, xHeightMm: 2.5 });
+  const noJoin505 = optimizeWordTrajectorySpacing({
+    tokens: tokensFromGlyphs([gA, gB]),
+    bank: bankNoJoin,
+    enableCodexEngine: true,
+    xHeightMm: 2.5,
+    widthScale: 1.0,
+    letterSpacing: 0,
+    lineStepMm: 5.0,
+    wordScale: 1.03,
+    exactTiltDeg: 0,
+    tokenPlans: exactTokenPlans,
+    maxRightExtentMm: 5.05,
+  });
+  assert.deepEqual(noJoin505.shiftsXHeight, [0, 0]);
+  assert.ok(Math.abs(noJoin505.renderedRightExtentMm - 5.15) < 1e-6);
+  assert.equal(noJoin505.fitsRightBound, false);
+
+  // 3. Valid narrower compatible alternative allows the word to fit cleanly inside 5.05mm without clipping
+  const narrowStroke = interpolateStroke(
+    [
+      [12, 140],
+      [68, 128],
+      [100, 152],
+      [128, 140], // 32px + 2px radius = 34px
+    ],
+    8,
+    230
+  );
+  const gBNarrow = makeSyntheticGlyph('ctrl-b-narrow', 'б', [narrowStroke], {
+    width: 34,
+    height: 56,
+    baselineRatio: 0.75,
+    leftBearing: 0,
+    rightBearing: 0,
+  });
+  const bankWithNarrow = makeBank([gA, gB, gBNarrow], {
+    cursiveJoin: 0.85,
+    letterSpacing: 0,
+    xHeightMm: 2.5,
+  });
+  const fittedNarrow = optimizeWordTrajectorySpacing({
+    tokens: tokensFromGlyphs([gA, gB]),
+    bank: bankWithNarrow,
+    enableCodexEngine: true,
+    xHeightMm: 2.5,
+    widthScale: 1.0,
+    letterSpacing: 0,
+    lineStepMm: 5.0,
+    wordScale: 1.03,
+    exactTiltDeg: 0,
+    tokenPlans: exactTokenPlans,
+    maxRightExtentMm: 5.05,
+  });
+  assert.equal(fittedNarrow.fitsRightBound, true);
+  assert.equal(fittedNarrow.resolvedGlyphs[1].id, 'ctrl-b-narrow');
+  assert.ok(fittedNarrow.renderedRightExtentMm <= 5.05 + 1e-6);
+
+  // 4. Single glyph (n === 1) with right overhang beyond cursor advance (via negative rightBearing):
+  // distinguishes cursorAdvanceMm (2.5mm) vs renderedRightExtentMm (~3.1875mm)!
+  const overhangStroke = interpolateStroke(
+    [
+      [16, 140],
+      [110, 128],
+      [160, 152],
+      [196, 140], // 49px + 2px radius = 51px (> 40px advance!)
+    ],
+    8,
+    230
+  );
+  const gSingleOverhang = makeSyntheticGlyph('single-overhang', 'а', [overhangStroke], {
+    width: 52, // 4*52 = 208 > 196 => supported() is true
+    height: 56,
+    baselineRatio: 0.75,
+    leftBearing: 0,
+    rightBearing: -0.3, // 52 - 0.3*40 = 40px exact advance (2.5mm)
+  });
+  const bankSingle = makeBank([gSingleOverhang], { cursiveJoin: 0.85, letterSpacing: 0, xHeightMm: 2.5 });
+  const singleRes = optimizeWordTrajectorySpacing({
+    tokens: tokensFromGlyphs([gSingleOverhang]),
+    bank: bankSingle,
+    enableCodexEngine: true,
+    xHeightMm: 2.5,
+    widthScale: 1.0,
+    letterSpacing: 0,
+    lineStepMm: 5.0,
+    wordScale: 1.0,
+    exactTiltDeg: 0,
+    tokenPlans: [{ scaleJitter: 1, yShiftMm: 0, extraTiltRad: 0, alpha: 1 }],
+    maxRightExtentMm: 2.8, // advance is 2.5mm (< 2.8), but ink right edge is 3.25mm (> 2.8!)
+  });
+  assert.ok(Math.abs(singleRes.cursorAdvanceMm - 2.5) < 1e-6);
+  assert.ok(singleRes.renderedRightExtentMm > singleRes.cursorAdvanceMm + 0.5);
+  assert.equal(singleRes.fitsRightBound, false, 'Single overhanging glyph must fail right bound when ink > 2.8mm');
+});
+
+test('multi-conflict sequential resolution resolves two distant conflicts, rejects skip-neighbor collisions, breaks ties cleanly, and validates getLockedChars on stale IDs', () => {
+  // Build two independent deeply colliding pairs inside one 6-letter word: "удтощу"
+  // Pair (0,1) = 'у'+'д', Pair (2,3) = clean 'т'+'о', Pair (4,5) = 'щ'+'у'
+  const gUDeepRight = makeSyntheticGlyph(
+    'mc-u-wide',
+    'у',
+    [
+      interpolateStroke([
+        [24, 155],
+        [44, 88],
+        [96, 88],
+        [116, 185],
+        [168, 250],
+        [174, 270],
+        [146, 210],
+        [124, 165],
+      ]),
+    ],
+    { rightBearing: -0.18 }
+  );
+  const gDDeepLeft = makeSyntheticGlyph(
+    'mc-d-wide',
+    'д',
+    [
+      interpolateStroke([
+        [112, 92],
+        [88, 165],
+        [100, 236],
+        [4, 266],
+        [12, 232],
+        [52, 188],
+        [126, 152],
+      ]),
+    ],
+    { leftBearing: -0.18 }
+  );
+  const gDClean = makeSyntheticGlyph(
+    'mc-d-clean',
+    'д',
+    [
+      interpolateStroke([
+        [76, 92],
+        [68, 165],
+        [82, 226],
+        [66, 254],
+        [54, 222],
+        [92, 170],
+        [128, 152],
+      ]),
+    ],
+    { leftBearing: -0.02, rightBearing: -0.02 }
+  );
+  const gT = makeNormalBodyGlyph('mc-t', 'т');
+  const gO = makeNormalBodyGlyph('mc-o', 'о');
+  const gShchWide = makeSyntheticGlyph(
+    'mc-shch-wide',
+    'щ',
+    [
+      interpolateStroke([
+        [24, 155],
+        [44, 88],
+        [96, 88],
+        [116, 185],
+        [168, 252],
+        [174, 272],
+        [146, 210],
+        [124, 165],
+      ]),
+    ],
+    { rightBearing: -0.18 }
+  );
+  const gShchClean = makeSyntheticGlyph(
+    'mc-shch-clean',
+    'щ',
+    [
+      interpolateStroke([
+        [28, 155],
+        [48, 88],
+        [88, 88],
+        [100, 185],
+        [106, 238],
+        [92, 246],
+        [88, 190],
+        [124, 158],
+      ]),
+    ],
+    { leftBearing: -0.02, rightBearing: -0.02 }
+  );
+  const gU2Left = makeSyntheticGlyph(
+    'mc-z-left',
+    'з',
+    [
+      interpolateStroke([
+        [112, 92],
+        [88, 165],
+        [100, 236],
+        [4, 266],
+        [12, 232],
+        [52, 188],
+        [126, 152],
+      ]),
+    ],
+    { leftBearing: -0.18 }
+  );
+
+  // Tie duplicate of gT (identical strokes): must never swap on a tie!
+  const gTDup = makeNormalBodyGlyph('mc-t-dup', 'т');
+
+  const multiBank = makeBank(
+    [gUDeepRight, gDDeepLeft, gDClean, gT, gTDup, gO, gShchWide, gShchClean, gU2Left],
+    { cursiveJoin: 0.85, letterSpacing: -0.04 }
+  );
+  const wordTokens = tokensFromGlyphs([gUDeepRight, gDDeepLeft, gT, gO, gShchWide, gU2Left]);
+
+  // 1. Both distant conflicts resolved in sequential combination (0 -> 2 replacements, 2+ -> 0 intersections)
+  const r1 = optimizeWordTrajectorySpacing({
+    tokens: wordTokens,
+    bank: multiBank,
+    enableCodexEngine: true,
+    xHeightMm: 3.15,
+    widthScale: 1.0,
+    letterSpacing: -0.04,
+    lineStepMm: 5.0,
+  });
+  const r2 = optimizeWordTrajectorySpacing({
+    tokens: wordTokens,
+    bank: multiBank,
+    enableCodexEngine: true,
+    xHeightMm: 3.15,
+    widthScale: 1.0,
+    letterSpacing: -0.04,
+    lineStepMm: 5.0,
+  });
+  assert.ok(r1.baseLoopIntersections >= 2, `Expected >=2 distant conflicts, got ${r1.baseLoopIntersections}`);
+  assert.equal(r1.finalLoopIntersections, 0, 'Sequential resolution must clear BOTH distant conflicts');
+  assert.equal(r1.unresolvedConflict, false);
+  assert.deepEqual(r1.replacedTokenIndices, [1, 4]);
+  assert.equal(r1.resolvedGlyphs[1].id, 'mc-d-clean');
+  assert.equal(r1.resolvedGlyphs[4].id, 'mc-shch-clean');
+  assert.equal(r1.resolvedGlyphs[2].id, 'mc-t', 'Tie-breaker must preserve original clean glyph');
+  assert.deepEqual(r1.resolvedGlyphs.map((g) => g.id), r2.resolvedGlyphs.map((g) => g.id));
+
+  // 2. Skip-neighbor (i-2, i) non-regression check:
+  // Word [g0='у', g1='и'(narrow), g2='д']: (0,1) has a small collision; alternative for 'у' clears (0,1)
+  // ONLY by extending a deep lower loop across narrow 'и' into 'д' (skip pair 0-2). Must be REJECTED!
+  const g0Base = makeSyntheticGlyph(
+    'sk-u-base',
+    'у',
+    [
+      interpolateStroke([
+        [24, 150],
+        [60, 100],
+        [120, 165],
+        [148, 165],
+      ]),
+    ],
+    { width: 40, rightBearing: -0.05 }
+  );
+  const g0SkipCrash = makeSyntheticGlyph(
+    'sk-u-skip-crash',
+    'у',
+    [
+      interpolateStroke([
+        [24, 150],
+        [60, 100],
+        [96, 175],
+        [110, 250],
+        [260, 256], // sweeps right past narrow g1 straight into g2's lower loop!
+        [120, 240],
+      ]),
+    ],
+    { width: 70, rightBearing: -0.8 } // advance = 70 - 32 = 38px, 4*70 = 280 > 260 => supported() is true!
+  );
+  const g1Narrow = makeSyntheticGlyph(
+    'sk-i-narrow',
+    'и',
+    [
+      interpolateStroke([
+        [14, 162],
+        [24, 96],
+        [32, 162],
+        [46, 96],
+        [56, 162],
+        [70, 150],
+      ]),
+    ],
+    { width: 22, leftBearing: -0.04, rightBearing: -0.04 }
+  );
+  const g2Loop = makeSyntheticGlyph(
+    'sk-d-far',
+    'д',
+    [
+      interpolateStroke([
+        [60, 100],
+        [52, 170],
+        [44, 245],
+        [28, 260],
+        [72, 250],
+        [104, 160],
+      ]),
+    ],
+    { width: 40, leftBearing: 0, rightBearing: 0 }
+  );
+  const skipBank = makeBank([g0Base, g0SkipCrash, g1Narrow, g2Loop], {
+    cursiveJoin: 0.85,
+    letterSpacing: 0,
+  });
+  const skipRes = optimizeWordTrajectorySpacing({
+    tokens: tokensFromGlyphs([g0Base, g1Narrow, g2Loop]),
+    bank: skipBank,
+    enableCodexEngine: true,
+    xHeightMm: 3.15,
+    widthScale: 1.0,
+    letterSpacing: 0,
+    lineStepMm: 5.0,
+    maxExtraXHeight: 0,
+  });
+  assert.notEqual(
+    skipRes.resolvedGlyphs[0].id,
+    'sk-u-skip-crash',
+    'Candidate creating a new skip-neighbor (0,2) collision must be rejected'
+  );
+
+  // 3. Shared getLockedChars validates (char, id) against current bank:
+  // Stale ID after re-import with same bank.id MUST NOT lock 'д', while valid ID MUST lock 'д'!
+  const staleLocked = getLockedChars(multiBank, { д: 'old-deleted-glyph-id' });
+  assert.equal(staleLocked.size, 0, 'Stale choice ID after re-import must not lock character');
+  const staleRes = optimizeWordTrajectorySpacing({
+    tokens: wordTokens,
+    bank: multiBank,
+    enableCodexEngine: true,
+    xHeightMm: 3.15,
+    widthScale: 1.0,
+    letterSpacing: -0.04,
+    lineStepMm: 5.0,
+    lockedChars: staleLocked,
+  });
+  assert.equal(staleRes.resolvedGlyphs[1].id, 'mc-d-clean');
+
+  const validLocked = getLockedChars(multiBank, { д: 'mc-d-wide' });
+  assert.deepEqual(Array.from(validLocked), ['д']);
+  const validLockedRes = optimizeWordTrajectorySpacing({
+    tokens: wordTokens,
+    bank: multiBank,
+    enableCodexEngine: true,
+    xHeightMm: 3.15,
+    widthScale: 1.0,
+    letterSpacing: -0.04,
+    lineStepMm: 5.0,
+    lockedChars: validLocked,
+  });
+  assert.equal(validLockedRes.resolvedGlyphs[1].id, 'mc-d-wide', 'Valid locked variant must stay intact');
+  assert.equal(validLockedRes.resolvedGlyphs[4].id, 'mc-shch-clean', 'Unlocked second conflict still resolves');
+  assert.equal(validLockedRes.unresolvedConflict, true, 'Locked unresolvable conflict must be reported honestly');
+});
+
 

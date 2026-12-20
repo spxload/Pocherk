@@ -11,6 +11,7 @@ import {
 } from './modules/handwriting-bank/storage';
 import {
   applyChoices,
+  getLockedChars,
   loadChoices,
   saveChoices,
   type Choices,
@@ -263,13 +264,10 @@ export default function App() {
     }, 3500);
   };
 
-  const lockedChars = React.useMemo(() => {
-    const set = new Set<string>();
-    for (const [ch, id] of Object.entries(choices)) {
-      if (id) set.add(ch);
-    }
-    return set;
-  }, [choices]);
+  const lockedChars = React.useMemo(
+    () => getLockedChars(writingBank, choices),
+    [writingBank, choices]
+  );
 
   const handleExportConspectPdf = async () => {
     if (!writingBank) {

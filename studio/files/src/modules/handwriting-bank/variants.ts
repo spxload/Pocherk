@@ -39,13 +39,23 @@ export function variantGroups(glyphs: GlyphSample[]): Array<[string, GlyphSample
     .sort(([a], [b]) => Number(/\p{L}/u.test(a)) - Number(/\p{L}/u.test(b)));
 }
 
+export function getLockedChars(
+  bank: HandwritingBank | null | undefined,
+  choices: Choices
+): Set<string> {
+  const locked = new Set<string>();
+  if (!bank) return locked;
+  for (const g of bank.glyphs) {
+    if (g.kind === 'char' && choices[g.text] === g.id) {
+      locked.add(g.text);
+    }
+  }
+  return locked;
+}
+
 export function applyChoices(bank: HandwritingBank, choices: Choices): HandwritingBank {
   // Validate preferences against the active bank so stale IDs never remove a character
-  const locked = new Set(
-    bank.glyphs
-      .filter((g) => g.kind === 'char' && choices[g.text] === g.id)
-      .map((g) => g.text)
-  );
+  const locked = getLockedChars(bank, choices);
   if (!locked.size) return bank;
   return {
     ...bank,

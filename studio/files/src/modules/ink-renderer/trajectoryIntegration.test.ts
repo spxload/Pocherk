@@ -687,3 +687,246 @@ test('render honors finalized zero-array plans, handles legacy pages safely, mat
   }
 });
 
+test('pre-clipping renderedInkRightMm stays within maxRightMm across line ends, narrow table cells, hyphenation, crossed-out prefixes, oversized words, and front/back duplex with exact Screen vs Print parity', async () => {
+  const env = createMockCanvasEnv();
+  const origDocument = globalThis.document;
+  const origImage = globalThis.Image;
+
+  class MockImg {
+    naturalWidth = 40;
+    naturalHeight = 56;
+    src = '';
+    async decode() {}
+  }
+
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      createElement: (tag: string) => (tag === 'canvas' ? env.makeCanvas() : {}),
+    },
+  });
+  Object.defineProperty(globalThis, 'Image', {
+    configurable: true,
+    value: MockImg,
+  });
+
+  try {
+    // Rich synthetic trajectory alphabet including '-' for trajectory hyphenation + overhanging loops
+    const chars = 'абвгдежзийклмнопрстуфхцчшщъыьэюяСУ-';
+    const glyphs: GlyphSample[] = [];
+    for (const ch of chars) {
+      const hasOverhang = ch === 'у' || ch === 'щ' || ch === 'д' || ch === 'з';
+      const stroke: [number, number, number, number][] = hasOverhang
+        ? Array.from({ length: 28 }, (_, i) => {
+            const t = i / 27;
+            // Right-overhanging descender loop reaching x=172 (43px + 2px radius > 40px width!)
+            const x = Math.round(20 + t * 152);
+            const y = Math.round(145 + Math.sin(t * Math.PI) * 95);
+            return [x, y, 8, 230];
+          })
+        : ch === '-'
+          ? Array.from({ length: 14 }, (_, i) => [16 + Math.round((i / 13) * 68), 148, 8, 225])
+          : Array.from({ length: 24 }, (_, i) => [20 + Math.round((i / 23) * 132), 148, 8, 225]);
+      glyphs.push({
+        id: `t05-${ch}`,
+        text: ch,
+        kind: 'char',
+        position: 'any',
+        alphaPngDataUrl: TINY_PNG,
+        width: ch === '-' ? 26 : hasOverhang ? 48 : 40,
+        height: 80,
+        baselineRatio: 0.56,
+        refXHeightPx: 40,
+        leftBearing: -0.04,
+        rightBearing: hasOverhang ? -0.24 : -0.04,
+        penPaths: [stroke],
+        createdAt: 1,
+      });
+    }
+
+    const baseBank = makeBank('t05-full-parity', glyphs, true);
+    const bank: HandwritingBank = {
+      ...baseBank,
+      style: {
+        ...baseBank.style,
+        xHeightMm: 3.1,
+        cursiveJoin: 0.85,
+        letterSpacing: -0.03,
+        wordTiltJitterDeg: 2.2,
+        mistakeRate: 18, // reliably generate crossed-out prefixes including near line ends
+      },
+    };
+
+    const paper = getPaperPreset('a5-grid-real');
+    const longWords =
+      'здание поддержка щука юла уд дд перераспределение дополнительный университетский ';
+    const oversizedUnspaced = 'щукаудазданиеподдержкащукаудазданиеподдержка';
+    const text = [
+      longWords.repeat(14),
+      oversizedUnspaced,
+      '| Столбец | Узкое поле | Слово |',
+      '| --- | --- | --- |',
+      '| здание | поддержка | щука |',
+      '| перераспределение | дополнительный | юла |',
+      longWords.repeat(18),
+    ].join('\n\n');
+
+    const seed = 4242;
+    const doc = composeHandwrittenDocument(text, bank, paper, seed, {
+      enableCodexEngine: true,
+    });
+
+    assert.ok(doc.pages.length >= 2, `Expected multi-page duplex doc, got ${doc.pages.length}`);
+    assert.equal(doc.pages[0].side, 'front');
+    assert.equal(doc.pages[1].side, 'back');
+    assert.ok(doc.stats.hyphenatedWords > 0, 'Expected hyphenated Russian words');
+
+    // Verify oversized unspaced word was split completely without dropping characters
+    const reconstructedOversized = doc.pages
+      .flatMap((p) => p.lines.flatMap((l) => l.words))
+      .filter((w) => !w.isSyntheticStrike)
+      .map((w) => w.text)
+      .join('');
+    assert.ok(
+      reconstructedOversized.includes('щукаудазданиеподдержка'),
+      'Oversized unspaced word must preserve all characters when wrapped'
+    );
+
+    let syntheticStrikesSeen = 0;
+    let totalTrajectoryWordsChecked = 0;
+
+    for (const page of doc.pages) {
+      const screenEvs: import('./sheetRenderer').WordRenderExecutionEvent[] = [];
+      const printEvs: import('./sheetRenderer').WordRenderExecutionEvent[] = [];
+
+      await renderComposedPageToCanvas(
+        env.makeCanvas() as unknown as HTMLCanvasElement,
+        page,
+        bank,
+        paper,
+        {
+          pxPerMm: 5.4,
+          forPrint: false,
+          seed,
+          enableCodexEngine: true,
+          onWordRendered: (ev) => screenEvs.push(ev),
+        }
+      );
+
+      await renderComposedPageToCanvas(
+        env.makeCanvas() as unknown as HTMLCanvasElement,
+        page,
+        bank,
+        paper,
+        {
+          pxPerMm: 300 / 25.4,
+          forPrint: true,
+          seed,
+          enableCodexEngine: true,
+          onWordRendered: (ev) => printEvs.push(ev),
+        }
+      );
+
+      // Exact Screen vs Print/PDF parity for the same seed
+      assert.equal(screenEvs.length, printEvs.length);
+      for (let i = 0; i < screenEvs.length; i++) {
+        const s = screenEvs[i];
+        const p = printEvs[i];
+        assert.equal(s.wordText, p.wordText);
+        assert.deepEqual(s.appliedGlyphIds, p.appliedGlyphIds);
+        assert.deepEqual(s.appliedShiftsXHeight, p.appliedShiftsXHeight);
+        assert.ok(typeof s.wordOriginXMm === 'number' && typeof p.wordOriginXMm === 'number');
+        assert.ok(typeof s.renderedInkRightMm === 'number' && typeof p.renderedInkRightMm === 'number');
+        assert.ok(
+          Math.abs(s.wordOriginXMm - p.wordOriginXMm) < 1e-6,
+          `Screen vs Print origin drift on "${s.wordText}": ${s.wordOriginXMm} vs ${p.wordOriginXMm}`
+        );
+        assert.ok(
+          Math.abs(s.renderedInkRightMm - p.renderedInkRightMm) < 1e-6,
+          `Screen vs Print ink right drift on "${s.wordText}": ${s.renderedInkRightMm} vs ${p.renderedInkRightMm}`
+        );
+
+        // Pre-clipping physical ink right edge MUST stay within maxRightMm!
+        if (s.invokedInk && typeof s.maxRightMm === 'number') {
+          totalTrajectoryWordsChecked++;
+          assert.ok(
+            s.renderedInkRightMm <= s.maxRightMm + 0.02,
+            `Page ${page.pageNumber} (${page.side}) word "${s.wordText}" exceeded pre-clipping right edge: ${s.renderedInkRightMm.toFixed(3)}mm > ${s.maxRightMm.toFixed(3)}mm`
+          );
+        }
+      }
+
+      for (const l of page.lines) {
+        for (const w of l.words) {
+          if (w.isSyntheticStrike) syntheticStrikesSeen++;
+        }
+      }
+    }
+
+    assert.ok(totalTrajectoryWordsChecked >= 120, `Expected >=120 checked trajectory words, got ${totalTrajectoryWordsChecked}`);
+    assert.ok(syntheticStrikesSeen > 0, 'Expected synthetic crossed-out prefix words to be verified');
+
+    // Mode A, PNG-only, and cursiveJoin=0 remain intact
+    const docModeA = composeHandwrittenDocument('здание щука уд', bank, paper, seed, {
+      enableCodexEngine: false,
+    });
+    const modeAEvs: import('./sheetRenderer').WordRenderExecutionEvent[] = [];
+    await renderComposedPageToCanvas(
+      env.makeCanvas() as unknown as HTMLCanvasElement,
+      docModeA.pages[0],
+      bank,
+      paper,
+      {
+        pxPerMm: 5.4,
+        forPrint: false,
+        seed,
+        enableCodexEngine: false,
+        onWordRendered: (ev) => modeAEvs.push(ev),
+      }
+    );
+    assert.ok(modeAEvs.every((e) => !e.invokedInk && e.appliedShiftsXHeight.every((s) => s === 0)));
+
+    const noJoinBank: HandwritingBank = {
+      ...bank,
+      style: { ...bank.style, cursiveJoin: 0, mistakeRate: 0 },
+    };
+    const docNoJoin = composeHandwrittenDocument('здание поддержка щука уд дд', noJoinBank, paper, seed, {
+      enableCodexEngine: true,
+    });
+    const noJoinEvs: import('./sheetRenderer').WordRenderExecutionEvent[] = [];
+    await renderComposedPageToCanvas(
+      env.makeCanvas() as unknown as HTMLCanvasElement,
+      docNoJoin.pages[0],
+      noJoinBank,
+      paper,
+      {
+        pxPerMm: 5.4,
+        forPrint: false,
+        seed,
+        enableCodexEngine: true,
+        onWordRendered: (ev) => noJoinEvs.push(ev),
+      }
+    );
+    assert.ok(noJoinEvs.length >= 5);
+    assert.ok(
+      noJoinEvs.every(
+        (e) =>
+          e.invokedInk &&
+          e.appliedShiftsXHeight.every((s) => s === 0) &&
+          typeof e.renderedInkRightMm === 'number' &&
+          (typeof e.maxRightMm !== 'number' || e.renderedInkRightMm <= e.maxRightMm + 0.02)
+      )
+    );
+  } finally {
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: origDocument,
+    });
+    Object.defineProperty(globalThis, 'Image', {
+      configurable: true,
+      value: origImage,
+    });
+  }
+});
+
+

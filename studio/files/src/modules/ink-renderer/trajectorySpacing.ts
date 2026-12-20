@@ -5,8 +5,17 @@ export const TRAJECTORY_SHIFT_CANDIDATES = [0, 0.05, 0.1, 0.16] as const;
 
 const MAX_CACHE_ENTRIES_PER_BANK = 512;
 const MAX_ALTERNATIVES_PER_LETTER = 6;
-/** Matches max spriteScaleJitter = 0.985 + 0.03 in sheetRenderer.ts */
+const MAX_ALT_ROUNDS = 4;
+const MAX_TOTAL_ALT_EVALS = 24;
+/** Matches max spriteScaleJitter = 0.985 + 0.03 in sheetRenderer.ts when per-token plans are not supplied */
 const MAX_SPRITE_SCALE_JITTER = 1.015;
+
+export interface TrajectoryTokenPlacement {
+  scaleJitter: number;
+  yShiftMm: number;
+  extraTiltRad: number;
+  alpha: number;
+}
 
 export interface WordTrajectorySpacingParams {
   tokens: readonly MatchedToken[];
@@ -16,19 +25,25 @@ export interface WordTrajectorySpacingParams {
   widthScale: number;
   letterSpacing: number;
   lineStepMm: number;
+  /** Real word-level scale factor (e.g. word.dynamics.scaleJitter); defaults to 1.0 */
+  wordScale?: number;
+  /** Pre-sampled per-token deterministic placement jitter shared between layout and renderer */
+  tokenPlans?: readonly TrajectoryTokenPlacement[];
   /** Optional upper bound on total extra advance width in xHeight units (e.g. tight cell / margin) */
   maxExtraXHeight?: number;
-  /** Optional absolute physical right-edge budget from word origin in mm (includes overhangs, scale, slant) */
+  /** Optional absolute physical right-edge budget from word origin in mm (includes overhangs, scale, slant, pen radius) */
   maxRightExtentMm?: number;
-  /** Optional worst-case absolute tilt/slant angle in degrees for physical right-edge verification */
+  /** Optional exact word rotation angle in degrees (used when known during layout/render) */
+  exactTiltDeg?: number;
+  /** Optional worst-case absolute tilt/slant angle in degrees when exactTiltDeg is unknown */
   maxTiltDeg?: number;
-  /** Optional set of characters explicitly locked by user variant choices (never swapped for alternatives) */
+  /** Optional set of characters explicitly locked by valid (char, id) user variant choices */
   lockedChars?: ReadonlySet<string>;
 }
 
 export interface WordTrajectorySpacingResult {
   shiftsXHeight: number[];
-  /** Resolved glyphs (same length as tokens); equals original glyphs unless an unlocked compatible alternative resolved a collision */
+  /** Resolved glyphs (same length as tokens); equals original glyphs unless an unlocked compatible alternative improved the word */
   resolvedGlyphs: GlyphSample[];
   replacedTokenIndices: number[];
   /** Extra advance width in xHeight units (shifts + width delta from any alternative glyph) */
@@ -37,8 +52,12 @@ export interface WordTrajectorySpacingResult {
   shiftExtraXHeight: number;
   /** Width delta in xHeight units caused by swapping an unlocked alternative glyph */
   glyphWidthDeltaXHeight: number;
-  /** Physical rightmost ink coordinate from word origin in mm (accounting for radius, overhangs, scale jitter, tilt) */
+  /** Exact cursor advance width in mm (distinct from outer ink edge) */
+  cursorAdvanceMm: number;
+  /** Physical rightmost ink coordinate from word origin in mm (accounting for pen radius, overhangs, scale, tilt) */
   renderedRightExtentMm: number;
+  /** True when renderedRightExtentMm fits within maxRightExtentMm (or when no right bound was given) */
+  fitsRightBound: boolean;
   baseCollisionScore: number;
   finalCollisionScore: number;
   baseDescenderCollision: number;
@@ -500,115 +519,203 @@ function glyphAdvanceXHeight(g: GlyphSample): number {
   return Math.max(0.2, g.width / ref + (g.leftBearing ?? 0) + (g.rightBearing ?? 0));
 }
 
-function placeWordWithShifts(
-  glyphs: readonly GlyphSample[],
-  shiftsXHeight: readonly number[],
-  xHeightMm: number,
-  widthScale: number,
-  letterSpacing: number,
-  lineStepMm: number
-): { placed: PlacedTrajectoryGlyph[]; cursorEndU: number } {
-  const stepRatio = lineStepMm / Math.max(1.5, xHeightMm);
-  const aboveU = Math.max(68.8, stepRatio * 40 * 0.83);
-  const belowU = Math.min(64.8, Math.max(34, stepRatio * 40 - 46.4));
-
-  const placed: PlacedTrajectoryGlyph[] = [];
-  let cursorU = 0;
-
-  for (let i = 0; i < glyphs.length; i++) {
-    const g = glyphs[i];
-    if (i > 0 && shiftsXHeight[i] > 0) {
-      cursorU += shiftsXHeight[i] * 40 * widthScale;
-    }
-    const drawWU = g.width * widthScale;
-    const lbU = (g.leftBearing ?? 0) * 40 * widthScale;
-    const rbU = (g.rightBearing ?? 0) * 40 * widthScale;
-
-    placed.push(place(g, cursorU + lbU, 0, widthScale, 1, 0, 1, aboveU, belowU));
-
-    const isLast = i === glyphs.length - 1;
-    const intraKernU = isLast ? 0 : letterSpacing * 40 * 0.58;
-    const naturalAdvU = drawWU + lbU + rbU;
-    cursorU += Math.max(40 * 0.2, naturalAdvU + intraKernU);
-  }
-
-  return { placed, cursorEndU: cursorU };
+export interface PlacedTrajectoryWordGeometry {
+  placed: PlacedTrajectoryGlyph[];
+  cursorAdvanceMm: number;
+  cursorEndU: number;
+  effectiveXHeightMm: number;
+  unitMm: number;
 }
 
 /**
- * Computes the physical rightmost ink coordinate (in mm from word origin) of placed trajectory glyphs,
- * conservatively accounting for stroke radii, contour overhangs, max spriteScaleJitter (1.015),
- * and word/glyph rotation tilt.
+ * Shared deterministic placement for B/C trajectory words used identically by
+ * trajectorySpacing, pageComposer, and sheetRenderer so layout and rendering
+ * never diverge on cursor advance or outer ink coordinates.
+ */
+export function placeTrajectoryWord(params: {
+  glyphs: readonly GlyphSample[];
+  shiftsXHeight: readonly number[];
+  xHeightMm: number;
+  widthScale: number;
+  letterSpacing: number;
+  lineStepMm: number;
+  wordScale?: number;
+  tokenPlans?: readonly TrajectoryTokenPlacement[];
+}): PlacedTrajectoryWordGeometry {
+  const {
+    glyphs,
+    shiftsXHeight,
+    xHeightMm,
+    widthScale,
+    letterSpacing,
+    lineStepMm,
+    wordScale = 1.0,
+    tokenPlans,
+  } = params;
+
+  const effectiveXHeightMm = Math.max(0.25, xHeightMm * wordScale);
+  const unitMm = effectiveXHeightMm / 40;
+  const aboveU = Math.max(68.8, (lineStepMm * 0.83) / unitMm);
+  const belowU = Math.min(64.8, Math.max(34, lineStepMm / unitMm - 46.4));
+
+  const placed: PlacedTrajectoryGlyph[] = [];
+  let cursorMm = 0;
+
+  for (let i = 0; i < glyphs.length; i++) {
+    const g = glyphs[i];
+    if (i > 0 && (shiftsXHeight[i] ?? 0) > 0) {
+      cursorMm += shiftsXHeight[i] * effectiveXHeightMm * widthScale;
+    }
+
+    const tp = tokenPlans?.[i];
+    const tokenScale = tp ? tp.scaleJitter : 1.0;
+    const tokenYShiftMm = tp ? tp.yShiftMm : 0;
+    const tokenExtraTiltRad = tp ? tp.extraTiltRad : 0;
+    const tokenAlpha = tp ? tp.alpha : 1;
+
+    const refH = Math.max(8, g.refXHeightPx);
+    const scaleMmPerPx = (effectiveXHeightMm / refH) * tokenScale;
+    const drawWMm = g.width * scaleMmPerPx * widthScale;
+    const lbMm = (g.leftBearing ?? 0) * effectiveXHeightMm * tokenScale * widthScale;
+    const rbMm = (g.rightBearing ?? 0) * effectiveXHeightMm * tokenScale * widthScale;
+
+    placed.push(
+      place(
+        g,
+        (cursorMm + lbMm) / unitMm,
+        tokenYShiftMm / unitMm,
+        (scaleMmPerPx * widthScale) / unitMm,
+        scaleMmPerPx / unitMm,
+        tokenExtraTiltRad,
+        tokenAlpha,
+        aboveU,
+        belowU
+      )
+    );
+
+    const isLast = i === glyphs.length - 1;
+    const intraKernMm = isLast ? 0 : letterSpacing * effectiveXHeightMm * 0.58;
+    const naturalAdvMm = drawWMm + lbMm + rbMm;
+    cursorMm += Math.max(effectiveXHeightMm * 0.2, naturalAdvMm + intraKernMm);
+  }
+
+  return {
+    placed,
+    cursorAdvanceMm: cursorMm,
+    cursorEndU: cursorMm / unitMm,
+    effectiveXHeightMm,
+    unitMm,
+  };
+}
+
+/**
+ * Computes the physical rightmost ink coordinate (in mm from word origin) of placed trajectory glyphs
+ * and optional planned links, accounting for stroke radii, contour overhangs, scale, and word tilt.
+ * Preserves the distinction between cursor advance and true outer ink edge.
  */
 export function computePlacedWordRightExtentMm(
   placed: readonly PlacedTrajectoryGlyph[],
   cursorEndU: number,
-  xHeightMm: number,
-  maxTiltDeg = 2.0
+  effectiveXHeightMm: number,
+  maxTiltDeg = 2.0,
+  options: {
+    exactTiltDeg?: number;
+    scaleMultiplier?: number;
+    route?: PlannedRoute;
+  } = {}
 ): number {
-  const mmPerUnit = xHeightMm / 40;
-  const tiltRad = (Math.abs(maxTiltDeg) * Math.PI) / 180;
-  const cosT = Math.cos(tiltRad);
-  const sinT = Math.sin(tiltRad);
+  const mmPerUnit = effectiveXHeightMm / 40;
+  const scaleMult = options.scaleMultiplier ?? MAX_SPRITE_SCALE_JITTER;
+  const hasExactTilt = typeof options.exactTiltDeg === 'number' && Number.isFinite(options.exactTiltDeg);
+  const thetaRad = hasExactTilt
+    ? (options.exactTiltDeg! * Math.PI) / 180
+    : (Math.abs(maxTiltDeg) * Math.PI) / 180;
+  const cosT = Math.cos(thetaRad);
+  const sinT = Math.sin(thetaRad);
 
-  let maxRightU = cursorEndU;
+  let maxInkRightU = -Infinity;
+  const scanContour = (contour: readonly TrajectoryPoint[]) => {
+    for (const p of contour) {
+      if (p.a <= 0) continue;
+      const sx = p.x * scaleMult;
+      const sy = p.y * scaleMult;
+      const r = p.r * scaleMult;
+      const rotatedRight = hasExactTilt
+        ? sx * cosT - sy * sinT + r
+        : sx * cosT + Math.abs(sy) * sinT + r;
+      if (rotatedRight > maxInkRightU) maxInkRightU = rotatedRight;
+    }
+  };
+
   for (const g of placed) {
     for (const contour of g.paths) {
-      for (const p of contour) {
-        if (p.a < 18) continue;
-        // Scale jitter slightly widens glyphs; tilt rotates vertical ascenders/descenders horizontally
-        const sx = p.x * MAX_SPRITE_SCALE_JITTER;
-        const sy = p.y * MAX_SPRITE_SCALE_JITTER;
-        const rotatedRight = sx * cosT + Math.abs(sy) * sinT + p.r * MAX_SPRITE_SCALE_JITTER;
-        if (rotatedRight > maxRightU) maxRightU = rotatedRight;
-      }
+      scanContour(contour);
+    }
+  }
+  if (options.route?.links) {
+    for (const link of options.route.links) {
+      if (link?.pts?.length) scanContour(link.pts);
     }
   }
 
-  return maxRightU * mmPerUnit;
+  const finalRightU = Number.isFinite(maxInkRightU) ? maxInkRightU : cursorEndU * scaleMult;
+  return finalRightU * mmPerUnit;
 }
 
-function evaluateWordPlacement(
-  placed: readonly PlacedTrajectoryGlyph[],
-  cursiveJoin: number,
-  shiftsXHeight: readonly number[]
-): {
+interface WordPlacementEval {
   route: PlannedRoute;
   collisionScore: number;
   descenderCollision: number;
   loopIntersections: number;
   planCost: number;
   objective: number;
+  /** Pure adjacent pair conflicts for (i-1, i), length = max(0, n-1) */
   pairConflicts: PairConflictMetrics[];
-} {
+  /** Skip-neighbor (far overhang) conflicts for (i-2, i), length = max(0, n-2) */
+  skipConflicts: PairConflictMetrics[];
+  /** Combined per-index conflict view (adjacent + skip landing at i) for diagnostics */
+  combinedPairConflicts: PairConflictMetrics[];
+}
+
+function evaluateWordPlacement(
+  placed: readonly PlacedTrajectoryGlyph[],
+  cursiveJoin: number,
+  shiftsXHeight: readonly number[]
+): WordPlacementEval {
   const route = plan(placed, cursiveJoin) as PlannedRoute;
   let collisionScore = 0;
   let descenderCollision = 0;
   let loopIntersections = 0;
   const pairConflicts: PairConflictMetrics[] = [];
+  const skipConflicts: PairConflictMetrics[] = [];
+  const combinedPairConflicts: PairConflictMetrics[] = [];
 
   for (let i = 1; i < placed.length; i++) {
     const link = route.links[i - 1];
-    const metrics = measurePlacedPairConflict(placed[i - 1], placed[i], link);
-    pairConflicts.push(metrics);
-    collisionScore += metrics.collision;
-    descenderCollision += metrics.descenderCollision;
+    const adj = measurePlacedPairConflict(placed[i - 1], placed[i], link);
+    pairConflicts.push(adj);
+    collisionScore += adj.collision;
+    descenderCollision += adj.descenderCollision;
+
+    const combined: PairConflictMetrics = { ...adj };
 
     // Also guard against a long lower loop from i-2 reaching glyph i
     if (i >= 2) {
-      const skipMetrics = measurePlacedPairConflict(placed[i - 2], placed[i]);
-      if (skipMetrics.descenderCollision > 0) {
-        collisionScore += skipMetrics.descenderCollision * 0.8;
-        descenderCollision += skipMetrics.descenderCollision * 0.8;
-        metrics.collision += skipMetrics.descenderCollision * 0.8;
-        metrics.descenderCollision += skipMetrics.descenderCollision * 0.8;
-        if (skipMetrics.hasLoopIntersection) {
-          metrics.hasLoopIntersection = true;
+      const skip = measurePlacedPairConflict(placed[i - 2], placed[i]);
+      skipConflicts.push(skip);
+      if (skip.descenderCollision > 0 || skip.hasLoopIntersection) {
+        collisionScore += skip.descenderCollision * 0.8;
+        descenderCollision += skip.descenderCollision * 0.8;
+        combined.collision += skip.descenderCollision * 0.8;
+        combined.descenderCollision += skip.descenderCollision * 0.8;
+        if (skip.hasLoopIntersection) {
+          combined.hasLoopIntersection = true;
         }
       }
     }
 
-    if (metrics.hasLoopIntersection || metrics.descenderCollision > 0.05) {
+    combinedPairConflicts.push(combined);
+    if (combined.hasLoopIntersection || combined.descenderCollision > 0.05) {
       loopIntersections += 1;
     }
   }
@@ -626,12 +733,64 @@ function evaluateWordPlacement(
     planCost,
     objective,
     pairConflicts,
+    skipConflicts,
+    combinedPairConflicts,
   };
+}
+
+function boundaryHasConflict(c: PairConflictMetrics): boolean {
+  return c.hasLoopIntersection || c.descenderCollision > 0.05 || c.collision > 0.05;
+}
+
+/**
+ * Ensures replacing a glyph NEVER creates a new collision on any previously clean
+ * boundary (adjacent OR skip-neighbor / far overhang) and never worsens a clean/other boundary.
+ */
+function createsOrWorsensBoundaryConflict(
+  before: WordPlacementEval,
+  after: WordPlacementEval,
+  changedTokenIdx: number
+): boolean {
+  // 1. Check all adjacent boundaries (i-1, i)
+  for (let idx = 0; idx < after.pairConflicts.length; idx++) {
+    const prev = before.pairConflicts[idx];
+    const next = after.pairConflicts[idx];
+    if (!boundaryHasConflict(prev) && boundaryHasConflict(next)) {
+      return true;
+    }
+    if (!prev.hasLoopIntersection && next.hasLoopIntersection) {
+      return true;
+    }
+    // On boundaries adjacent to the changed glyph (or any other boundary), forbid worsening an existing conflict
+    const touchesChanged = idx === changedTokenIdx - 1 || idx === changedTokenIdx;
+    if (touchesChanged || boundaryHasConflict(prev)) {
+      if (next.descenderCollision > prev.descenderCollision + 0.05) return true;
+      if (next.collision > prev.collision + 0.05) return true;
+    }
+  }
+
+  // 2. Check all skip-neighbor (far overhang) boundaries (i-2, i)
+  for (let idx = 0; idx < after.skipConflicts.length; idx++) {
+    const prev = before.skipConflicts[idx];
+    const next = after.skipConflicts[idx];
+    if (!boundaryHasConflict(prev) && boundaryHasConflict(next)) {
+      return true;
+    }
+    if (!prev.hasLoopIntersection && next.hasLoopIntersection) {
+      return true;
+    }
+    if (next.descenderCollision > prev.descenderCollision + 0.05) return true;
+    if (next.collision > prev.collision + 0.05) return true;
+  }
+
+  return false;
 }
 
 function zeroResult(
   glyphs: readonly GlyphSample[],
-  renderedRightExtentMm = 0
+  cursorAdvanceMm = 0,
+  renderedRightExtentMm = 0,
+  fitsRightBound = true
 ): WordTrajectorySpacingResult {
   const len = glyphs.length;
   return {
@@ -641,7 +800,9 @@ function zeroResult(
     totalExtraXHeight: 0,
     shiftExtraXHeight: 0,
     glyphWidthDeltaXHeight: 0,
+    cursorAdvanceMm,
     renderedRightExtentMm,
+    fitsRightBound,
     baseCollisionScore: 0,
     finalCollisionScore: 0,
     baseDescenderCollision: 0,
@@ -669,8 +830,10 @@ function cloneResult(r: WordTrajectorySpacingResult): WordTrajectorySpacingResul
 
 interface ShiftSearchOutcome {
   shifts: number[];
-  evalRes: ReturnType<typeof evaluateWordPlacement>;
+  evalRes: WordPlacementEval;
+  cursorAdvanceMm: number;
   renderedRightExtentMm: number;
+  fitsRightBound: boolean;
 }
 
 function searchOptimalShiftsForGlyphs(params: {
@@ -680,8 +843,11 @@ function searchOptimalShiftsForGlyphs(params: {
   widthScale: number;
   letterSpacing: number;
   lineStepMm: number;
+  wordScale: number;
+  tokenPlans?: readonly TrajectoryTokenPlacement[];
   shiftBudget: number;
   maxRightExtentMm: number;
+  exactTiltDeg?: number;
   maxTiltDeg: number;
 }): ShiftSearchOutcome {
   const {
@@ -691,59 +857,99 @@ function searchOptimalShiftsForGlyphs(params: {
     widthScale,
     letterSpacing,
     lineStepMm,
+    wordScale,
+    tokenPlans,
     shiftBudget,
     maxRightExtentMm,
+    exactTiltDeg,
     maxTiltDeg,
   } = params;
   const n = glyphs.length;
+  const scaleMultiplier = tokenPlans ? 1.0 : MAX_SPRITE_SCALE_JITTER;
   const baseShifts = new Array<number>(n).fill(0);
-  const basePlacedRes = placeWordWithShifts(
-    glyphs,
-    baseShifts,
-    xHeightMm,
-    widthScale,
-    letterSpacing,
-    lineStepMm
-  );
-  const baseEval = evaluateWordPlacement(basePlacedRes.placed, cursiveJoin, baseShifts);
-  const baseRightMm = computePlacedWordRightExtentMm(
-    basePlacedRes.placed,
-    basePlacedRes.cursorEndU,
-    xHeightMm,
-    maxTiltDeg
-  );
 
-  if (shiftBudget < TRAJECTORY_SHIFT_CANDIDATES[1] - 1e-9) {
-    return { shifts: baseShifts, evalRes: baseEval, renderedRightExtentMm: baseRightMm };
+  const measureWithShifts = (shifts: readonly number[]) => {
+    const geom = placeTrajectoryWord({
+      glyphs,
+      shiftsXHeight: shifts,
+      xHeightMm,
+      widthScale,
+      letterSpacing,
+      lineStepMm,
+      wordScale,
+      tokenPlans,
+    });
+    const evalRes = evaluateWordPlacement(geom.placed, cursiveJoin, shifts);
+    const renderedRightExtentMm = computePlacedWordRightExtentMm(
+      geom.placed,
+      geom.cursorEndU,
+      geom.effectiveXHeightMm,
+      maxTiltDeg,
+      {
+        exactTiltDeg,
+        scaleMultiplier,
+        route: evalRes.route,
+      }
+    );
+    const fitsRightBound =
+      !Number.isFinite(maxRightExtentMm) || renderedRightExtentMm <= maxRightExtentMm + 1e-6;
+    return { geom, evalRes, renderedRightExtentMm, fitsRightBound };
+  };
+
+  const baseMeasured = measureWithShifts(baseShifts);
+
+  if (
+    n < 2 ||
+    cursiveJoin <= 0 ||
+    !baseMeasured.fitsRightBound ||
+    shiftBudget < TRAJECTORY_SHIFT_CANDIDATES[1] - 1e-9
+  ) {
+    return {
+      shifts: baseShifts,
+      evalRes: baseMeasured.evalRes,
+      cursorAdvanceMm: baseMeasured.geom.cursorAdvanceMm,
+      renderedRightExtentMm: baseMeasured.renderedRightExtentMm,
+      fitsRightBound: baseMeasured.fitsRightBound,
+    };
   }
 
   const problematic: number[] = [];
   for (let i = 1; i < n; i++) {
-    if (!isPairEligibleForSpacing(basePlacedRes.placed[i - 1], basePlacedRes.placed[i])) continue;
-    const conflict = baseEval.pairConflicts[i - 1];
-    if (conflict.collision > 0.05 || conflict.crampedJoin) {
+    if (!isPairEligibleForSpacing(baseMeasured.geom.placed[i - 1], baseMeasured.geom.placed[i])) {
+      continue;
+    }
+    const conflict = baseMeasured.evalRes.combinedPairConflicts[i - 1];
+    if (conflict.collision > 0.05 || conflict.descenderCollision > 0.05 || conflict.crampedJoin) {
       problematic.push(i);
     }
   }
 
   let bestShifts = baseShifts;
-  let bestEval = baseEval;
-  let bestRightMm = baseRightMm;
+  let bestEval = baseMeasured.evalRes;
+  let bestRightMm = baseMeasured.renderedRightExtentMm;
+  let bestCursorMm = baseMeasured.geom.cursorAdvanceMm;
+  let bestFits: boolean = baseMeasured.fitsRightBound;
 
   if (problematic.length === 0) {
-    return { shifts: bestShifts, evalRes: bestEval, renderedRightExtentMm: bestRightMm };
+    return {
+      shifts: bestShifts,
+      evalRes: bestEval,
+      cursorAdvanceMm: bestCursorMm,
+      renderedRightExtentMm: bestRightMm,
+      fitsRightBound: bestFits,
+    };
   }
 
   const sumShifts = (arr: readonly number[]) => arr.reduce((a, b) => a + b, 0);
 
   const isBetter = (
-    cand: ReturnType<typeof evaluateWordPlacement>,
+    cand: WordPlacementEval,
     candShifts: readonly number[],
-    incumbent: ReturnType<typeof evaluateWordPlacement>,
+    incumbent: WordPlacementEval,
     incumbentShifts: readonly number[]
   ) => {
     // If base had zero collision (cramped join only), require a meaningful plan improvement
-    if (baseEval.collisionScore <= 0.05 && cand.collisionScore <= 0.05) {
+    if (baseMeasured.evalRes.collisionScore <= 0.05 && cand.collisionScore <= 0.05) {
       const gain = incumbent.planCost - cand.planCost;
       const extraDelta = sumShifts(candShifts) - sumShifts(incumbentShifts);
       if (extraDelta > 0 && gain < 2.5) return false;
@@ -772,26 +978,14 @@ function searchOptimalShiftsForGlyphs(params: {
       if (idx === problematic.length) {
         const total = sumShifts(current);
         if (total <= 1e-9 || total > shiftBudget + 1e-9) return;
-        const placedRes = placeWordWithShifts(
-          glyphs,
-          current,
-          xHeightMm,
-          widthScale,
-          letterSpacing,
-          lineStepMm
-        );
-        const rightMm = computePlacedWordRightExtentMm(
-          placedRes.placed,
-          placedRes.cursorEndU,
-          xHeightMm,
-          maxTiltDeg
-        );
-        if (!fitsLimits(current, rightMm)) return;
-        const ev = evaluateWordPlacement(placedRes.placed, cursiveJoin, current);
-        if (isBetter(ev, current, bestEval, bestShifts)) {
-          bestEval = ev;
+        const measured = measureWithShifts(current);
+        if (!fitsLimits(current, measured.renderedRightExtentMm)) return;
+        if (isBetter(measured.evalRes, current, bestEval, bestShifts)) {
+          bestEval = measured.evalRes;
           bestShifts = current.slice();
-          bestRightMm = rightMm;
+          bestRightMm = measured.renderedRightExtentMm;
+          bestCursorMm = measured.geom.cursorAdvanceMm;
+          bestFits = measured.fitsRightBound;
         }
         return;
       }
@@ -814,26 +1008,14 @@ function searchOptimalShiftsForGlyphs(params: {
           if (candShift === prevVal) continue;
           working[pairIdx] = candShift;
           if (sumShifts(working) > shiftBudget + 1e-9) continue;
-          const placedRes = placeWordWithShifts(
-            glyphs,
-            working,
-            xHeightMm,
-            widthScale,
-            letterSpacing,
-            lineStepMm
-          );
-          const rightMm = computePlacedWordRightExtentMm(
-            placedRes.placed,
-            placedRes.cursorEndU,
-            xHeightMm,
-            maxTiltDeg
-          );
-          if (!fitsLimits(working, rightMm)) continue;
-          const ev = evaluateWordPlacement(placedRes.placed, cursiveJoin, working);
-          if (isBetter(ev, working, bestEval, bestShifts)) {
-            bestEval = ev;
+          const measured = measureWithShifts(working);
+          if (!fitsLimits(working, measured.renderedRightExtentMm)) continue;
+          if (isBetter(measured.evalRes, working, bestEval, bestShifts)) {
+            bestEval = measured.evalRes;
             bestShifts = working.slice();
-            bestRightMm = rightMm;
+            bestRightMm = measured.renderedRightExtentMm;
+            bestCursorMm = measured.geom.cursorAdvanceMm;
+            bestFits = measured.fitsRightBound;
             localBestVal = candShift;
             changed = true;
           }
@@ -844,13 +1026,19 @@ function searchOptimalShiftsForGlyphs(params: {
     }
   }
 
-  return { shifts: bestShifts, evalRes: bestEval, renderedRightExtentMm: bestRightMm };
+  return {
+    shifts: bestShifts,
+    evalRes: bestEval,
+    cursorAdvanceMm: bestCursorMm,
+    renderedRightExtentMm: bestRightMm,
+    fitsRightBound: bestFits,
+  };
 }
 
 /**
- * Optimizes inter-token spacing (and, only if a real collision still persists, compatible unlocked
- * alternative glyphs in the same bank) for a single trajectory word in B/C mode without global
- * tracking, word exceptions, or glyph distortion.
+ * Optimizes inter-token spacing (and, only if a real collision or right-edge overflow still
+ * persists, sequential compatible unlocked alternative glyphs in the same bank) for a single
+ * trajectory word in B/C mode without global tracking, word exceptions, or glyph distortion.
  *
  * Strictly never modifies A, PNG banks, zero cursiveJoin, digits, punctuation, script boundaries,
  * locked user variants, or internal strokes of an existing ligature.
@@ -866,8 +1054,11 @@ export function optimizeWordTrajectorySpacing(
     widthScale,
     letterSpacing,
     lineStepMm,
+    wordScale = 1.0,
+    tokenPlans,
     maxExtraXHeight,
     maxRightExtentMm,
+    exactTiltDeg,
     maxTiltDeg = 2.0,
     lockedChars,
   } = params;
@@ -881,12 +1072,7 @@ export function optimizeWordTrajectorySpacing(
     rawGlyphs.push(t.glyph);
   }
 
-  if (
-    !enableCodexEngine ||
-    bank.useTrajectories === false ||
-    bank.style.cursiveJoin <= 0 ||
-    n < 2
-  ) {
+  if (!enableCodexEngine || bank.useTrajectories === false || n === 0) {
     return zeroResult(rawGlyphs);
   }
 
@@ -899,8 +1085,42 @@ export function optimizeWordTrajectorySpacing(
       ? Math.max(0, maxRightExtentMm)
       : Infinity;
 
-  // Floor quantization (never rounding UP) prevents a looser budget's cache entry from ever
-  // being returned for a tighter budget (e.g. 0.100 vs 0.096).
+  const effectiveXHeightMm = Math.max(0.25, xHeightMm * wordScale);
+  const scaleMultiplier = tokenPlans ? 1.0 : MAX_SPRITE_SCALE_JITTER;
+
+  // When cursiveJoin <= 0 (disabled connections), NEVER shift or swap forms,
+  // but STILL return exact cursorAdvanceMm, renderedRightExtentMm, and fitsRightBound!
+  if (bank.style.cursiveJoin <= 0) {
+    const baseZeroShifts = new Array<number>(n).fill(0);
+    const geom = placeTrajectoryWord({
+      glyphs: rawGlyphs,
+      shiftsXHeight: baseZeroShifts,
+      xHeightMm,
+      widthScale,
+      letterSpacing,
+      lineStepMm,
+      wordScale,
+      tokenPlans,
+    });
+    const route = plan(geom.placed, 0) as PlannedRoute;
+    const rightMm = computePlacedWordRightExtentMm(
+      geom.placed,
+      geom.cursorEndU,
+      geom.effectiveXHeightMm,
+      maxTiltDeg,
+      { exactTiltDeg, scaleMultiplier, route }
+    );
+    const fitsRightBound = !Number.isFinite(rightBoundMm) || rightMm <= rightBoundMm + 1e-6;
+    return zeroResult(
+      rawGlyphs,
+      Number(geom.cursorAdvanceMm.toFixed(4)),
+      Number(rightMm.toFixed(4)),
+      fitsRightBound
+    );
+  }
+
+  // Floor quantization (never rounding UP) prevents a looser budget/right-bound cache entry
+  // from ever being returned for a tighter constraint (e.g. 0.100 vs 0.096 or 5.15 vs 5.05).
   const budgetKey = Number.isFinite(budget) ? String(Math.floor(budget * 10000)) : 'inf';
   const rightKey = Number.isFinite(rightBoundMm) ? String(Math.floor(rightBoundMm * 1000)) : 'inf';
   const lockedKey = lockedChars?.size
@@ -910,37 +1130,54 @@ export function optimizeWordTrajectorySpacing(
         .join(',')
     : '';
   const posKey = tokens.map((t) => `${t.kind[0]}${t.position[0]}`).join('');
-  const cacheKey = `${rawGlyphs.map((g) => g.id).join('|')}|${posKey}|${widthScale.toFixed(4)}|${letterSpacing.toFixed(4)}|${bank.style.cursiveJoin.toFixed(3)}|${(lineStepMm / Math.max(1.5, xHeightMm)).toFixed(3)}|${maxTiltDeg.toFixed(2)}|${budgetKey}|${rightKey}|${lockedKey}`;
+  const tiltKey =
+    typeof exactTiltDeg === 'number' && Number.isFinite(exactTiltDeg)
+      ? `e${exactTiltDeg.toFixed(3)}`
+      : `m${maxTiltDeg.toFixed(2)}`;
+  const tokenPlansKey = tokenPlans
+    ? tokenPlans
+        .map((tp) => `${tp.scaleJitter.toFixed(4)},${tp.yShiftMm.toFixed(4)},${tp.extraTiltRad.toFixed(4)}`)
+        .join(';')
+    : 'std';
+
+  const cacheKey = `${rawGlyphs.map((g) => g.id).join('|')}|${posKey}|${effectiveXHeightMm.toFixed(4)}|${widthScale.toFixed(4)}|${letterSpacing.toFixed(4)}|${bank.style.cursiveJoin.toFixed(3)}|${lineStepMm.toFixed(3)}|${tiltKey}|${tokenPlansKey}|${budgetKey}|${rightKey}|${lockedKey}`;
 
   let bankMap = spacingCache.get(bank);
   const cached = bankMap?.get(cacheKey);
-  if (
-    cached &&
-    cached.totalExtraXHeight <= budget + 1e-9 &&
-    (!Number.isFinite(rightBoundMm) ||
-      cached.totalExtraXHeight <= 1e-9 ||
-      cached.renderedRightExtentMm <= rightBoundMm + 1e-6)
-  ) {
-    return cloneResult(cached);
+  if (cached) {
+    const cachedMatchesRightBound =
+      !Number.isFinite(rightBoundMm) ||
+      cached.fitsRightBound === (cached.renderedRightExtentMm <= rightBoundMm + 1e-6);
+    if (
+      cached.totalExtraXHeight <= budget + 1e-9 &&
+      cachedMatchesRightBound &&
+      (!Number.isFinite(rightBoundMm) ||
+        !cached.fitsRightBound ||
+        cached.renderedRightExtentMm <= rightBoundMm + 1e-6)
+    ) {
+      return cloneResult(cached);
+    }
   }
 
-  // 1. Evaluate base placement on original glyphs
+  // 1. Evaluate base placement on original glyphs (including n === 1 single glyph!)
   const baseZeroShifts = new Array<number>(n).fill(0);
-  const basePlacedRes = placeWordWithShifts(
-    rawGlyphs,
-    baseZeroShifts,
+  const baseGeom = placeTrajectoryWord({
+    glyphs: rawGlyphs,
+    shiftsXHeight: baseZeroShifts,
     xHeightMm,
     widthScale,
     letterSpacing,
-    lineStepMm
-  );
+    lineStepMm,
+    wordScale,
+    tokenPlans,
+  });
   const baseEval = evaluateWordPlacement(
-    basePlacedRes.placed,
+    baseGeom.placed,
     bank.style.cursiveJoin,
     baseZeroShifts
   );
 
-  // 2. First try minimal spacing shifts on the ORIGINAL glyphs within available width
+  // 2. First try minimal spacing shifts on the ORIGINAL glyphs within available width & right bound
   const origOutcome = searchOptimalShiftsForGlyphs({
     glyphs: rawGlyphs,
     cursiveJoin: bank.style.cursiveJoin,
@@ -948,47 +1185,225 @@ export function optimizeWordTrajectorySpacing(
     widthScale,
     letterSpacing,
     lineStepMm,
+    wordScale,
+    tokenPlans,
     shiftBudget: budget,
     maxRightExtentMm: rightBoundMm,
+    exactTiltDeg,
     maxTiltDeg,
   });
 
   let bestGlyphs = rawGlyphs;
   let bestShifts = origOutcome.shifts;
   let bestEval = origOutcome.evalRes;
+  let bestCursorMm = origOutcome.cursorAdvanceMm;
   let bestRightMm = origOutcome.renderedRightExtentMm;
+  let bestFitsRightBound = origOutcome.fitsRightBound;
   let bestGlyphWidthDelta = 0;
 
-  // 3. ONLY if a real collision STILL remains after spacing shifts on original glyphs,
-  // consider compatible, unlocked alternatives in the same bank (checking BOTH adjacent boundaries).
-  const hasResidualCollision =
-    bestEval.collisionScore > 0.05 || bestEval.descenderCollision > 0.05;
+  const baseSumWidth = rawGlyphs.reduce((acc, g) => acc + glyphAdvanceXHeight(g), 0);
+  const countReplaced = (gs: readonly GlyphSample[]) => {
+    let cnt = 0;
+    for (let i = 0; i < gs.length; i++) {
+      if (gs[i].id !== rawGlyphs[i].id) cnt++;
+    }
+    return cnt;
+  };
+  let totalAltEvals = 0;
 
-  if (hasResidualCollision) {
+  // 3A. If base word overflows the physical right edge, look for a compatible unlocked narrower
+  // alternative that brings the word strictly within maxRightExtentMm without creating new collisions.
+  if (!bestFitsRightBound && Number.isFinite(rightBoundMm)) {
+    for (let round = 0; round < 2 && !bestFitsRightBound && totalAltEvals < MAX_TOTAL_ALT_EVALS; round++) {
+      let roundBest: {
+        glyphs: GlyphSample[];
+        outcome: ShiftSearchOutcome;
+        widthDelta: number;
+      } | null = null;
+
+      // Prefer checking from right to left (trailing overhang & last glyph have strongest impact on right edge)
+      for (let tokenIdx = n - 1; tokenIdx >= 0 && totalAltEvals < MAX_TOTAL_ALT_EVALS; tokenIdx--) {
+        const alternatives = getCompatibleAlternatives(
+          bank,
+          tokens[tokenIdx],
+          bestGlyphs[tokenIdx],
+          lockedChars
+        );
+        if (alternatives.length === 0) continue;
+
+        for (const alt of alternatives) {
+          if (totalAltEvals >= MAX_TOTAL_ALT_EVALS) break;
+          totalAltEvals++;
+
+          const candGlyphs = bestGlyphs.slice();
+          candGlyphs[tokenIdx] = alt;
+          const candSumWidth = candGlyphs.reduce((acc, g) => acc + glyphAdvanceXHeight(g), 0);
+          const widthDelta = candSumWidth - baseSumWidth;
+          const remainingShiftBudget = budget - Math.max(0, widthDelta);
+          if (remainingShiftBudget < -1e-9) continue;
+
+          const candOutcome = searchOptimalShiftsForGlyphs({
+            glyphs: candGlyphs,
+            cursiveJoin: bank.style.cursiveJoin,
+            xHeightMm,
+            widthScale,
+            letterSpacing,
+            lineStepMm,
+            wordScale,
+            tokenPlans,
+            shiftBudget: Math.max(0, remainingShiftBudget),
+            maxRightExtentMm: rightBoundMm,
+            exactTiltDeg,
+            maxTiltDeg,
+          });
+
+          const candShiftSum = candOutcome.shifts.reduce((a, b) => a + b, 0);
+          if (Math.max(0, widthDelta) + candShiftSum > budget + 1e-9) continue;
+          if (createsOrWorsensBoundaryConflict(bestEval, candOutcome.evalRes, tokenIdx)) continue;
+
+          const improvesFit =
+            (candOutcome.fitsRightBound && !bestFitsRightBound) ||
+            candOutcome.renderedRightExtentMm < bestRightMm - 0.01;
+          if (!improvesFit) continue;
+
+          if (
+            !roundBest ||
+            (candOutcome.fitsRightBound && !roundBest.outcome.fitsRightBound) ||
+            (candOutcome.fitsRightBound === roundBest.outcome.fitsRightBound &&
+              (candOutcome.evalRes.loopIntersections < roundBest.outcome.evalRes.loopIntersections ||
+                (candOutcome.evalRes.loopIntersections === roundBest.outcome.evalRes.loopIntersections &&
+                  candOutcome.renderedRightExtentMm < roundBest.outcome.renderedRightExtentMm - 1e-4)))
+          ) {
+            roundBest = { glyphs: candGlyphs, outcome: candOutcome, widthDelta };
+          }
+        }
+      }
+
+      if (!roundBest) break;
+      bestGlyphs = roundBest.glyphs;
+      bestShifts = roundBest.outcome.shifts;
+      bestEval = roundBest.outcome.evalRes;
+      bestCursorMm = roundBest.outcome.cursorAdvanceMm;
+      bestRightMm = roundBest.outcome.renderedRightExtentMm;
+      bestFitsRightBound = roundBest.outcome.fitsRightBound;
+      bestGlyphWidthDelta = roundBest.widthDelta;
+    }
+  }
+
+  // 3B. ONLY if a real collision STILL remains after spacing shifts, run bounded sequential rounds
+  // over compatible unlocked alternatives (building on previous rounds to resolve multiple independent conflicts),
+  // strictly rejecting any candidate that introduces or worsens a conflict on any adjacent or skip-neighbor boundary.
+  const hasResidualCollision = (ev: WordPlacementEval) =>
+    ev.loopIntersections > 0 || ev.collisionScore > 0.05 || ev.descenderCollision > 0.05;
+
+  for (
+    let round = 0;
+    round < MAX_ALT_ROUNDS &&
+    n >= 2 &&
+    hasResidualCollision(bestEval) &&
+    totalAltEvals < MAX_TOTAL_ALT_EVALS;
+    round++
+  ) {
+    const currentGeom = placeTrajectoryWord({
+      glyphs: bestGlyphs,
+      shiftsXHeight: bestShifts,
+      xHeightMm,
+      widthScale,
+      letterSpacing,
+      lineStepMm,
+      wordScale,
+      tokenPlans,
+    });
+
     const collidingTokenIndices = new Set<number>();
     for (let i = 1; i < n; i++) {
-      if (!isPairEligibleForSpacing(basePlacedRes.placed[i - 1], basePlacedRes.placed[i])) continue;
-      const c = bestEval.pairConflicts[i - 1];
-      if (c.collision > 0.05 || c.descenderCollision > 0.05) {
+      if (!isPairEligibleForSpacing(currentGeom.placed[i - 1], currentGeom.placed[i])) continue;
+      const adj = bestEval.pairConflicts[i - 1];
+      if (boundaryHasConflict(adj)) {
         collidingTokenIndices.add(i - 1);
         collidingTokenIndices.add(i);
       }
+      if (i >= 2) {
+        const skip = bestEval.skipConflicts[i - 2];
+        if (boundaryHasConflict(skip)) {
+          collidingTokenIndices.add(i - 2);
+          collidingTokenIndices.add(i);
+        }
+      }
     }
 
-    const baseSumWidth = rawGlyphs.reduce((acc, g) => acc + glyphAdvanceXHeight(g), 0);
     const orderedIndices = [...collidingTokenIndices].sort((a, b) => a - b);
+    if (orderedIndices.length === 0) break;
+
+    let roundBest: {
+      glyphs: GlyphSample[];
+      outcome: ShiftSearchOutcome;
+      widthDelta: number;
+    } | null = null;
+
+    const isStrictlyBetterCandidate = (
+      cand: { glyphs: GlyphSample[]; outcome: ShiftSearchOutcome; widthDelta: number },
+      inc: {
+        glyphs: readonly GlyphSample[];
+        evalRes: WordPlacementEval;
+        shifts: readonly number[];
+        widthDelta: number;
+        fitsRightBound: boolean;
+      }
+    ): boolean => {
+      if (cand.outcome.fitsRightBound && !inc.fitsRightBound) return true;
+      if (!cand.outcome.fitsRightBound && inc.fitsRightBound) return false;
+
+      const candEv = cand.outcome.evalRes;
+      const incEv = inc.evalRes;
+
+      const candResolved = !hasResidualCollision(candEv);
+      const incResolved = !hasResidualCollision(incEv);
+      const candTotalExtra =
+        Math.max(0, cand.widthDelta) + cand.outcome.shifts.reduce((a, b) => a + b, 0);
+      const incTotalExtra = Math.max(0, inc.widthDelta) + inc.shifts.reduce((a, b) => a + b, 0);
+
+      if (candResolved && !incResolved) return true;
+      if (!candResolved && incResolved) return false;
+
+      if (candEv.loopIntersections < incEv.loopIntersections) return true;
+      if (candEv.loopIntersections > incEv.loopIntersections) return false;
+
+      if (candResolved && incResolved) {
+        const candRep = countReplaced(cand.glyphs);
+        const incRep = countReplaced(inc.glyphs);
+        if (candRep < incRep) return true;
+        if (candRep > incRep) return false;
+        if (candTotalExtra < incTotalExtra - 1e-6) return true;
+        if (candTotalExtra > incTotalExtra + 1e-6) return false;
+        return candEv.objective < incEv.objective - 0.15;
+      }
+
+      if (candEv.descenderCollision < incEv.descenderCollision - 0.15) return true;
+      if (
+        Math.abs(candEv.descenderCollision - incEv.descenderCollision) <= 0.15 &&
+        candEv.collisionScore < incEv.collisionScore - 0.15
+      ) {
+        return true;
+      }
+      return false;
+    };
 
     for (const tokenIdx of orderedIndices) {
+      if (totalAltEvals >= MAX_TOTAL_ALT_EVALS) break;
       const alternatives = getCompatibleAlternatives(
         bank,
         tokens[tokenIdx],
-        rawGlyphs[tokenIdx],
+        bestGlyphs[tokenIdx],
         lockedChars
       );
       if (alternatives.length === 0) continue;
 
       for (const alt of alternatives) {
-        const candGlyphs = rawGlyphs.slice();
+        if (totalAltEvals >= MAX_TOTAL_ALT_EVALS) break;
+        totalAltEvals++;
+
+        const candGlyphs = bestGlyphs.slice();
         candGlyphs[tokenIdx] = alt;
 
         const candSumWidth = candGlyphs.reduce((acc, g) => acc + glyphAdvanceXHeight(g), 0);
@@ -1003,53 +1418,51 @@ export function optimizeWordTrajectorySpacing(
           widthScale,
           letterSpacing,
           lineStepMm,
+          wordScale,
+          tokenPlans,
           shiftBudget: Math.max(0, remainingShiftBudget),
           maxRightExtentMm: rightBoundMm,
+          exactTiltDeg,
           maxTiltDeg,
         });
 
         const candShiftSum = candOutcome.shifts.reduce((a, b) => a + b, 0);
         const candTotalExtra = Math.max(0, widthDelta) + candShiftSum;
         if (candTotalExtra > budget + 1e-9) continue;
-        if (
-          Number.isFinite(rightBoundMm) &&
-          candOutcome.renderedRightExtentMm > rightBoundMm + 1e-6
-        ) {
-          continue;
-        }
+        if (bestFitsRightBound && !candOutcome.fitsRightBound) continue;
+        if (createsOrWorsensBoundaryConflict(bestEval, candOutcome.evalRes, tokenIdx)) continue;
 
-        const bestShiftSum = bestShifts.reduce((a, b) => a + b, 0);
-        const bestTotalExtra = Math.max(0, bestGlyphWidthDelta) + bestShiftSum;
+        const candEntry = { glyphs: candGlyphs, outcome: candOutcome, widthDelta };
+        const incumbent = roundBest
+          ? {
+              glyphs: roundBest.glyphs,
+              evalRes: roundBest.outcome.evalRes,
+              shifts: roundBest.outcome.shifts,
+              widthDelta: roundBest.widthDelta,
+              fitsRightBound: roundBest.outcome.fitsRightBound,
+            }
+          : {
+              glyphs: bestGlyphs,
+              evalRes: bestEval,
+              shifts: bestShifts,
+              widthDelta: bestGlyphWidthDelta,
+              fitsRightBound: bestFitsRightBound,
+            };
 
-        // Require meaningful collision reduction without worsening the opposite boundary
-        const candResolved =
-          candOutcome.evalRes.collisionScore <= 0.05 &&
-          candOutcome.evalRes.descenderCollision <= 0.05;
-        const bestResolved =
-          bestEval.collisionScore <= 0.05 && bestEval.descenderCollision <= 0.05;
-
-        const strictlyBetter =
-          (candResolved && !bestResolved) ||
-          (candResolved &&
-            bestResolved &&
-            (candTotalExtra < bestTotalExtra - 1e-6 ||
-              (Math.abs(candTotalExtra - bestTotalExtra) <= 1e-6 &&
-                candOutcome.evalRes.objective < bestEval.objective - 0.15))) ||
-          (!bestResolved &&
-            (candOutcome.evalRes.descenderCollision < bestEval.descenderCollision - 0.15 ||
-              (Math.abs(candOutcome.evalRes.descenderCollision - bestEval.descenderCollision) <=
-                0.15 &&
-                candOutcome.evalRes.collisionScore < bestEval.collisionScore - 0.15)));
-
-        if (strictlyBetter) {
-          bestGlyphs = candGlyphs;
-          bestShifts = candOutcome.shifts;
-          bestEval = candOutcome.evalRes;
-          bestRightMm = candOutcome.renderedRightExtentMm;
-          bestGlyphWidthDelta = widthDelta;
+        if (isStrictlyBetterCandidate(candEntry, incumbent)) {
+          roundBest = candEntry;
         }
       }
     }
+
+    if (!roundBest) break;
+    bestGlyphs = roundBest.glyphs;
+    bestShifts = roundBest.outcome.shifts;
+    bestEval = roundBest.outcome.evalRes;
+    bestCursorMm = roundBest.outcome.cursorAdvanceMm;
+    bestRightMm = roundBest.outcome.renderedRightExtentMm;
+    bestFitsRightBound = roundBest.outcome.fitsRightBound;
+    bestGlyphWidthDelta = roundBest.widthDelta;
   }
 
   const adjustedPairIndices: number[] = [];
@@ -1070,8 +1483,8 @@ export function optimizeWordTrajectorySpacing(
 
   const unresolvedPairIndices: number[] = [];
   for (let i = 1; i < n; i++) {
-    const c = bestEval.pairConflicts[i - 1];
-    if (c.collision > 0.05 || c.descenderCollision > 0.05 || c.hasLoopIntersection) {
+    const c = bestEval.combinedPairConflicts[i - 1];
+    if (boundaryHasConflict(c)) {
       unresolvedPairIndices.push(i);
     }
   }
@@ -1085,7 +1498,9 @@ export function optimizeWordTrajectorySpacing(
     totalExtraXHeight,
     shiftExtraXHeight,
     glyphWidthDeltaXHeight: bestGlyphWidthDelta,
+    cursorAdvanceMm: Number(bestCursorMm.toFixed(4)),
     renderedRightExtentMm: Number(bestRightMm.toFixed(4)),
+    fitsRightBound: bestFitsRightBound,
     baseCollisionScore: Number(baseEval.collisionScore.toFixed(3)),
     finalCollisionScore: Number(bestEval.collisionScore.toFixed(3)),
     baseDescenderCollision: Number(baseEval.descenderCollision.toFixed(3)),

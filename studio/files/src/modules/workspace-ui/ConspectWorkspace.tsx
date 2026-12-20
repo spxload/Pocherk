@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import type { HandwritingBank, HandwritingStyleDNA } from '../handwriting-bank/types';
 import { isLegacySyntheticBank, parseBankBackup } from '../handwriting-bank/storage';
-import type { Choices } from '../handwriting-bank/variants';
+import { getLockedChars, type Choices } from '../handwriting-bank/variants';
 import {
   getBankSlotForCompareMode,
   type BankSlot,
@@ -136,13 +136,10 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
   const [renderedBreakdown, setRenderedBreakdown] = useState<PageRenderBreakdown | null>(null);
   const renderSeqRef = useRef(0);
 
-  const lockedChars = useMemo(() => {
-    const set = new Set<string>();
-    for (const [ch, id] of Object.entries(choices)) {
-      if (id) set.add(ch);
-    }
-    return set;
-  }, [choices]);
+  const lockedChars = useMemo(
+    () => getLockedChars(bank, choices),
+    [bank, choices]
+  );
 
   const composed = useMemo(
     () =>
