@@ -33,7 +33,10 @@ import {
   type PaperCalibration,
 } from './modules/layout-engine/paperPresets';
 import { SAMPLE_CONSPECT_TEXT } from './modules/layout-engine/textParser';
-import { composeHandwrittenDocument } from './modules/layout-engine/pageComposer';
+import {
+  composeHandwrittenDocument,
+  createBrowserFallbackTextMeasurer,
+} from './modules/layout-engine/pageComposer';
 import {
   buildParsedDocumentFromHandwrittenPages,
   exportHandwrittenPagesToPdfBytes,
@@ -268,6 +271,7 @@ export default function App() {
     target: 'pdf' | 'duplex';
     pages: number[];
     count: number;
+    summary: string;
   } | null>(null);
 
   useEffect(() => {
@@ -279,6 +283,25 @@ export default function App() {
     [writingBank, choices]
   );
 
+  const measureFallbackTextWidthMm = React.useMemo(
+    () => createBrowserFallbackTextMeasurer(),
+    []
+  );
+
+  const formatBlockingOverflowSummary = (
+    blocking: Array<{ code: string; pageNumber: number; message: string }>
+  ) => {
+    const hasIndivisible = blocking.some((d) => d.code === 'indivisible-char-overflow');
+    const hasOutputBounds = blocking.some((d) => d.code === 'output-bounds-overflow');
+    if (hasIndivisible && hasOutputBounds) {
+      return 'Неделимый символ шире границы и выход за границы вывода';
+    }
+    if (hasOutputBounds) {
+      return 'Выход за границы вывода (риск обрезки нижней петли или строки таблицы)';
+    }
+    return 'Неделимый символ шире границы';
+  };
+
   const handleExportConspectPdf = async (allowOverflow = false) => {
     if (!writingBank) {
       showNotice('Банк C ещё не загружен — импортируйте JSON или переключитесь на A/B.');
@@ -289,9 +312,10 @@ export default function App() {
       const composed = composeHandwrittenDocument(text, writingBank, paper, seed, {
         enableCodexEngine,
         lockedChars,
+        measureFallbackTextWidthMm,
       });
       const overflowDiags = composed.diagnostics.filter(
-        (d) => d.code === 'indivisible-char-overflow'
+        (d) => d.code === 'indivisible-char-overflow' || d.code === 'output-bounds-overflow'
       );
       if (overflowDiags.length > 0 && !allowOverflow) {
         const affectedPages = [...new Set(overflowDiags.map((d) => d.pageNumber))].sort(
@@ -301,6 +325,7 @@ export default function App() {
           target: 'pdf',
           pages: affectedPages,
           count: overflowDiags.length,
+          summary: formatBlockingOverflowSummary(overflowDiags),
         });
         return;
       }
@@ -352,9 +377,10 @@ export default function App() {
       const composed = composeHandwrittenDocument(text, writingBank, paper, seed, {
         enableCodexEngine,
         lockedChars,
+        measureFallbackTextWidthMm,
       });
       const overflowDiags = composed.diagnostics.filter(
-        (d) => d.code === 'indivisible-char-overflow'
+        (d) => d.code === 'indivisible-char-overflow' || d.code === 'output-bounds-overflow'
       );
       if (overflowDiags.length > 0 && !allowOverflow) {
         const affectedPages = [...new Set(overflowDiags.map((d) => d.pageNumber))].sort(
@@ -364,6 +390,7 @@ export default function App() {
           target: 'duplex',
           pages: affectedPages,
           count: overflowDiags.length,
+          summary: formatBlockingOverflowSummary(overflowDiags),
         });
         return;
       }
@@ -489,7 +516,7 @@ export default function App() {
           className="bg-red-700 text-white text-xs font-medium px-4 py-2 flex flex-wrap items-center justify-center gap-3 shrink-0"
         >
           <span>
-            Неделимый символ шире границы ({pendingOverflowExport.count}, стр.{' '}
+            {pendingOverflowExport.summary} ({pendingOverflowExport.count}, стр.{' '}
             {pendingOverflowExport.pages.join(', ')}). Экспорт с риском обрезки приостановлен.
           </span>
           <div className="flex items-center gap-2">

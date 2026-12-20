@@ -68,8 +68,24 @@ export interface WordRenderExecutionEvent {
   renderedInkRightMm?: number;
   /** Exact physical bottommost ink offset below word baseline in mm measured BEFORE canvas clipping */
   renderedInkBottomMm?: number;
+  /** Exact physical topmost ink offset relative to word baseline in mm measured BEFORE canvas clipping */
+  renderedInkTopMm?: number;
+  /** Exact physical topmost world Y in mm measured BEFORE canvas clipping */
+  renderedInkWorldTopMm?: number;
+  /** Exact physical bottommost world Y in mm measured BEFORE canvas clipping */
+  renderedInkWorldBottomMm?: number;
   /** Applied belowU passed to penMotion.place */
   appliedBelowU?: number;
+  /** Applied lineStepMm passed to penMotion.place / fitLoops */
+  appliedLineStepMm?: number;
+  /** Gap from previous word cursor advance end to this word origin (mm) */
+  cursorGapFromPrevMm?: number;
+  /** True ink-to-ink gap from previous word right ink edge to this word left ink edge (mm) */
+  inkGapFromPrevMm?: number;
+  /** Confirmed overflow past [hardLeftMm, hardRightMm] in mm measured BEFORE canvas clipping (0 when clean) */
+  confirmedBoundaryOverflowMm?: number;
+  /** Explicit reason when confirmedBoundaryOverflowMm > 0 */
+  boundaryViolationReason?: 'none' | 'fallback-width-exceeded-budget' | 'hard-bound-exceeded';
   /** Hard physical left boundary in mm for this line/cell */
   hardLeftMm?: number;
   /** Hard physical right boundary in mm for this line/cell */
@@ -480,13 +496,17 @@ function renderComposedLine(
   let headingStartPx: number | null = null;
   let headingEndPx = 0;
   let prevWordEndPx = -1;
+  let prevWordInkEndPx = -1;
+  let prevWordWasFallback = false;
+  const minInkGapPx = 0.35 * pxPerMm;
   const minWordGapPx = Math.max(
-    0.35 * pxPerMm,
+    minInkGapPx,
     style.xHeightMm *
       cellScaleMult *
       Math.max(0.55, style.wordSpacing * (options.inTableCell ? 0.58 : 0.72)) *
       pxPerMm
   );
+  const effectiveLineStepMm = options.lineStep ?? line.lineStepMm ?? 5;
 
   for (const word of line.words) {
     const sizeFactor =
@@ -513,16 +533,24 @@ function renderComposedLine(
       (typeof options.maxRightPx === 'number'
         ? options.maxRightPx / pxPerMm
         : line.maxRightMm ?? page.widthMm - page.rightMarginMm);
+    const wordLeftOverhangPx = Math.max(0, -(word.inkLeftExtentMm ?? 0)) * pxPerMm;
     let wordXPx =
       prevWordEndPx < 0
         ? plannedXPx
         : word.attachedToPrev
           ? prevWordEndPx + 0.15 * pxPerMm
-          : Math.max(plannedXPx, prevWordEndPx + minWordGapPx);
+          : Math.max(
+              plannedXPx,
+              prevWordEndPx + minWordGapPx,
+              prevWordInkEndPx + minInkGapPx + wordLeftOverhangPx
+            );
+
+    let pushedByFallbackOverflow = false;
 
     // If a preceding PNG/font fallback word rendered wider than estimated and pushed this
-    // trajectory word past hardRightMm, tighten the inter-word gap down to >= 0.35 mm so
-    // the words never collide while preserving the hard right physical margin.
+    // trajectory word past hardRightMm, tighten the inter-word gap down to >= 0.35 mm ink-to-ink
+    // (accounting for negative left overhang!) so strokes never collide; if even minSafeXPx exceeds
+    // hardRightMm, keep ink separated and report confirmedBoundaryOverflowMm explicitly.
     if (
       prevWordEndPx >= 0 &&
       !word.attachedToPrev &&
@@ -532,8 +560,15 @@ function renderComposedLine(
       wordXPx / pxPerMm + word.inkRightExtentMm > effectiveHardRightMm + 1e-6
     ) {
       const targetMaxXPx = (effectiveHardRightMm - word.inkRightExtentMm) * pxPerMm;
-      const minSafeXPx = Math.max(plannedXPx, prevWordEndPx + 0.35 * pxPerMm);
+      const minSafeXPx = Math.max(
+        plannedXPx,
+        prevWordEndPx + minInkGapPx,
+        prevWordInkEndPx + minInkGapPx + wordLeftOverhangPx
+      );
       wordXPx = Math.max(minSafeXPx, Math.min(wordXPx, targetMaxXPx));
+      if (minSafeXPx > targetMaxXPx + 1e-4 && prevWordWasFallback) {
+        pushedByFallbackOverflow = true;
+      }
     }
 
     const slopeDeltaPx = (wordXPx - line.leftXMm * pxPerMm) * Math.sin(lineSlopeRad);
@@ -590,8 +625,11 @@ function renderComposedLine(
     let previousEnd: InkPoint | null = null;
     let renderedInkLeftMm: number | undefined;
     let renderedInkRightMm: number | undefined;
+    let renderedInkTopMm: number | undefined;
     let renderedInkBottomMm: number | undefined;
     let appliedBelowU: number | undefined;
+    let fallbackMinInkPx = 0;
+    let fallbackMaxInkPx = 0;
 
     // Strictly honor the finalized layout plan (including all-zero plans when budget forbade shifts).
     // For legacy ComposedPage objects lacking trajectoryPairShifts, stay safely at zero shifts
@@ -637,7 +675,7 @@ function renderComposedLine(
         xHeightMm: style.xHeightMm * cellScaleMult * sizeFactor,
         widthScale: line.dynamics.effectiveWidthScale,
         letterSpacing: style.letterSpacing,
-        lineStepMm: options.lineStep ?? 5,
+        lineStepMm: effectiveLineStepMm,
         wordScale: word.dynamics.scaleJitter,
         tokenPlans: effectiveTokenPlans,
         belowU: word.trajectoryBelowU,
@@ -663,6 +701,7 @@ function renderComposedLine(
         );
         renderedInkLeftMm = wordXPx / pxPerMm + inkBoundsMm.leftMm;
         renderedInkRightMm = wordXPx / pxPerMm + inkBoundsMm.rightMm;
+        renderedInkTopMm = inkBoundsMm.topMm;
         renderedInkBottomMm = inkBoundsMm.bottomMm;
 
         if (!ink(ctx, route, unit, style.inkColorHex)) {
@@ -746,7 +785,7 @@ function renderComposedLine(
 
           if (useCodexEngine) {
             // Fit tall loops into available line spacing without distorting letter bodies
-            const step = (options.lineStep ?? 5) * pxPerMm;
+            const step = effectiveLineStepMm * pxPerMm;
             const room = Math.min(
               1.62 * targetXHeightPx,
               Math.max(0.85 * targetXHeightPx, step - 1.16 * targetXHeightPx)
@@ -765,6 +804,11 @@ function renderComposedLine(
           }
 
           ctx.restore();
+
+          if (cursorPx + lbPx < fallbackMinInkPx) fallbackMinInkPx = cursorPx + lbPx;
+          if (cursorPx + lbPx + drawW > fallbackMaxInkPx) {
+            fallbackMaxInkPx = cursorPx + lbPx + drawW;
+          }
 
           const isLastInWord = tIdx === word.tokens.length - 1;
           const intraWordKernPx = isLastInWord ? 0 : style.letterSpacing * targetXHeightPx * 0.58;
@@ -789,6 +833,7 @@ function renderComposedLine(
               rng,
             }
           );
+          if (cursorPx + advPx > fallbackMaxInkPx) fallbackMaxInkPx = cursorPx + advPx;
           cursorPx += advPx + style.letterSpacing * targetXHeightPx * 0.25;
         } else {
           previousEnd = null;
@@ -847,9 +892,12 @@ function renderComposedLine(
           }
 
           ctx.restore();
+          if (cursorPx + measuredW > fallbackMaxInkPx) fallbackMaxInkPx = cursorPx + measuredW;
           cursorPx += measuredW + style.letterSpacing * targetXHeightPx * 0.4;
         }
       }
+      renderedInkLeftMm = (wordXPx + fallbackMinInkPx) / pxPerMm;
+      renderedInkRightMm = (wordXPx + Math.max(cursorPx, fallbackMaxInkPx)) / pxPerMm;
     }
 
     const actualEndPx = wordXPx + Math.max(cursorPx, 0.25 * pxPerMm);
@@ -857,6 +905,27 @@ function renderComposedLine(
     const strikeRightMm = word.style === 'strike' ? actualEndPx / pxPerMm + 0.65 : -Infinity;
     const reportedLeftMm = Math.min(renderedInkLeftMm ?? wordXPx / pxPerMm, strikeLeftMm);
     const reportedRightMm = Math.max(renderedInkRightMm ?? actualEndPx / pxPerMm, strikeRightMm);
+    const renderedInkWorldTopMm =
+      typeof renderedInkTopMm === 'number' ? wordBaselinePx / pxPerMm + renderedInkTopMm : undefined;
+    const renderedInkWorldBottomMm =
+      typeof renderedInkBottomMm === 'number'
+        ? wordBaselinePx / pxPerMm + renderedInkBottomMm
+        : undefined;
+    const cursorGapFromPrevMm =
+      prevWordEndPx >= 0 ? (wordXPx - prevWordEndPx) / pxPerMm : undefined;
+    const inkGapFromPrevMm =
+      prevWordInkEndPx >= 0 ? reportedLeftMm - prevWordInkEndPx / pxPerMm : undefined;
+    const confirmedBoundaryOverflowMm = Math.max(
+      0,
+      reportedRightMm - effectiveHardRightMm,
+      effectiveHardLeftMm - reportedLeftMm
+    );
+    const boundaryViolationReason: NonNullable<WordRenderExecutionEvent['boundaryViolationReason']> =
+      confirmedBoundaryOverflowMm > 1e-4
+        ? pushedByFallbackOverflow || (prevWordWasFallback && wordXPx > plannedXPx + 1e-4)
+          ? 'fallback-width-exceeded-budget'
+          : 'hard-bound-exceeded'
+        : 'none';
 
     if (options.onWordRendered) {
       options.onWordRendered({
@@ -870,8 +939,16 @@ function renderComposedLine(
         cursorEndXMm: actualEndPx / pxPerMm,
         renderedInkLeftMm: reportedLeftMm,
         renderedInkRightMm: reportedRightMm,
+        renderedInkTopMm,
         renderedInkBottomMm,
+        renderedInkWorldTopMm,
+        renderedInkWorldBottomMm,
         appliedBelowU,
+        appliedLineStepMm: effectiveLineStepMm,
+        cursorGapFromPrevMm,
+        inkGapFromPrevMm,
+        confirmedBoundaryOverflowMm: Number(confirmedBoundaryOverflowMm.toFixed(4)),
+        boundaryViolationReason,
         hardLeftMm: effectiveHardLeftMm,
         hardRightMm: effectiveHardRightMm,
         maxRightMm:
@@ -885,6 +962,8 @@ function renderComposedLine(
     ctx.restore();
 
     prevWordEndPx = actualEndPx;
+    prevWordInkEndPx = Math.max(actualEndPx, reportedRightMm * pxPerMm);
+    prevWordWasFallback = !useMotion;
     headingEndPx = Math.max(headingEndPx, actualEndPx);
 
     // Hand-drawn underline for __underlined__ words
@@ -962,10 +1041,12 @@ function renderHandwrittenTable(
   pxPerMm: number,
   baseFontFamily: string,
   rng: () => number,
+  defaultCellLineStepMm: number,
   enableCodexEngine = true,
   onWordRendered?: (event: WordRenderExecutionEvent) => void
 ): void {
   const style = bank.style;
+  const tableCellLineStepMm = table.cellLineStepMm ?? defaultCellLineStepMm;
   const leftPx = table.leftXMm * pxPerMm;
   const rightPx = (table.leftXMm + table.widthMm) * pxPerMm;
   const topPx = table.topYMm * pxPerMm;
@@ -1062,7 +1143,7 @@ function renderHandwrittenTable(
           hardRightMm:
             cellLine.hardRightMm ?? cell.xMm + cell.widthMm - Math.min(1.0, cell.widthMm * 0.15),
           maxRightPx: lineMaxRightPx,
-          lineStep: 4.6,
+          lineStep: cellLine.lineStepMm ?? tableCellLineStepMm,
           enableCodexEngine,
           onWordRendered,
         });
@@ -1127,6 +1208,9 @@ export async function renderComposedPageToCanvas(
   const rng = createSeededRandom(seed + page.pageNumber * 7919);
   const baseFontFamily = `'${style.fallbackFontFamily}', 'Caveat', 'Marck Script', cursive`;
 
+  const pageLineStepMm = Math.max(4.0, paper.lineStepMm * style.lineHeightMultiplier);
+  const defaultCellLineStepMm = Math.max(4.4, pageLineStepMm * 0.92);
+
   // 3. Render handwritten text lines
   for (const line of page.lines) {
     const lineMaxRightMm = line.maxRightMm ?? page.widthMm - page.rightMarginMm;
@@ -1134,7 +1218,7 @@ export async function renderComposedPageToCanvas(
       hardLeftMm: line.hardLeftMm ?? page.leftMarginMm,
       hardRightMm: line.hardRightMm ?? page.widthMm - page.rightMarginMm,
       maxRightPx: lineMaxRightMm * pxPerMm,
-      lineStep: paper.lineStepMm * style.lineHeightMultiplier,
+      lineStep: line.lineStepMm ?? pageLineStepMm,
       enableCodexEngine,
       onWordRendered,
     });
@@ -1150,6 +1234,7 @@ export async function renderComposedPageToCanvas(
       pxPerMm,
       baseFontFamily,
       rng,
+      defaultCellLineStepMm,
       enableCodexEngine,
       onWordRendered
     );

@@ -27,13 +27,19 @@ import {
   optimizeWordTrajectorySpacing,
   type TrajectoryTokenPlacement,
 } from '../ink-renderer/trajectorySpacing';
-import { resolveInterlineLoopsForLines } from '../ink-renderer/interlineLoops';
+import {
+  buildWordWorldGeometryMm,
+  resolveInterlineLoopsForLines,
+  STRIKE_LEFT_OVERHANG_MM,
+  STRIKE_RIGHT_OVERHANG_MM,
+} from '../ink-renderer/interlineLoops';
 
 export type WordBoundaryGuarantee = 'trajectory-exact' | 'fallback-estimated';
 
 export type LayoutDiagnosticCode =
   | 'indivisible-char-overflow'
-  | 'interline-loop-conflict';
+  | 'interline-loop-conflict'
+  | 'output-bounds-overflow';
 
 export interface LayoutDiagnostic {
   code: LayoutDiagnosticCode;
@@ -46,6 +52,7 @@ export interface LayoutDiagnostic {
   availableWidthMm?: number;
   overflowMm: number;
   naturalDropMm?: number;
+  reason?: string;
   message: string;
 }
 
@@ -89,6 +96,8 @@ export interface ComposedLine {
   lineIndex: number;
   blockKind: BlockKind;
   baselineYMm: number;
+  /** Unified vertical line step (mm) shared identically across planning, interline check, and rendering */
+  lineStepMm?: number;
   leftXMm: number;
   /** Hard physical left boundary in mm computed independently from page/cell geometry */
   hardLeftMm?: number;
@@ -122,6 +131,8 @@ export interface ComposedTable {
   topYMm: number;
   widthMm: number;
   heightMm: number;
+  /** Unified cell line step (mm) shared identically with sheetRenderer and interlineLoops */
+  cellLineStepMm?: number;
   colWidthsMm: number[];
   rows: ComposedTableRow[];
 }
@@ -232,11 +243,44 @@ function hashTextForSeed(text: string): number {
   return h >>> 0;
 }
 
-const STRIKE_LEFT_OVERHANG_MM = 0.55;
-const STRIKE_RIGHT_OVERHANG_MM = 0.65;
 const PNG_MAX_SPRITE_SCALE_JITTER = 1.015;
+const MIN_INK_TO_INK_GAP_MM = 0.35;
+const CELL_TOP_INK_PAD_MM = 0.55;
+const CELL_BOTTOM_INK_PAD_MM = 0.85;
 
-function estimateWordWidthMm(
+export type FallbackTextWidthMeasurer = (params: {
+  text: string;
+  xHeightMm: number;
+  widthScale: number;
+  fontFamily: string;
+  isBold: boolean;
+}) => number | null;
+
+let cachedBrowserMeasureCanvas: HTMLCanvasElement | null = null;
+
+/**
+ * Returns a browser 2D-canvas text width measurer matching sheetRenderer.ts fallback font metrics
+ * so font-fallback words wrap accurately BEFORE render. Returns undefined in non-DOM environments.
+ */
+export function createBrowserFallbackTextMeasurer(): FallbackTextWidthMeasurer | undefined {
+  if (typeof document === 'undefined') return undefined;
+  return ({ text, xHeightMm, widthScale, fontFamily, isBold }) => {
+    if (!cachedBrowserMeasureCanvas) {
+      cachedBrowserMeasureCanvas = document.createElement('canvas');
+    }
+    const ctx = cachedBrowserMeasureCanvas.getContext('2d');
+    if (!ctx) return null;
+    const pxPerMm = 10;
+    const fontPx = xHeightMm * pxPerMm * 1.62 * 1.03;
+    const weight = isBold ? 600 : 400;
+    ctx.font = `${weight} ${fontPx.toFixed(1)}px '${fontFamily}', 'Caveat', 'Marck Script', cursive`;
+    const measuredPx = ctx.measureText(text).width * widthScale;
+    if (!Number.isFinite(measuredPx) || measuredPx <= 0) return null;
+    return measuredPx / pxPerMm + 0.08;
+  };
+}
+
+function estimateWordBoundsMm(
   tokens: MatchedToken[],
   xHeightMm: number,
   widthScale: number,
@@ -244,32 +288,69 @@ function estimateWordWidthMm(
   spanStyle: InlineSpanStyle,
   blockKind: BlockKind,
   inTableCell = false,
-  wordScale = 1.0
-): number {
+  wordScale = 1.0,
+  options?: {
+    fallbackFontFamily?: string;
+    isBoldFallback?: boolean;
+    measureFallbackTextWidthMm?: FallbackTextWidthMeasurer;
+  }
+): { advanceMm: number; inkLeftExtentMm: number; inkRightExtentMm: number } {
   const sizeFactor = getWordSizeFactor(spanStyle, blockKind, inTableCell);
   const effXHeightMm = xHeightMm * sizeFactor * wordScale;
+  const strikeLeftExtra = spanStyle === 'strike' ? STRIKE_LEFT_OVERHANG_MM : 0;
+  const strikeRightExtra = spanStyle === 'strike' ? STRIKE_RIGHT_OVERHANG_MM : 0;
 
-  let width = 0;
+  let cursor = 0;
+  let minInkX = 0;
+  let maxInkX = 0;
+
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     if (token.glyph && token.glyph.refXHeightPx > 0 && token.glyph.width > 0) {
-      // Match sheetRenderer.ts PNG sprite advance upper bound (including spriteScaleJitter <= 1.015 and 0.58 intra-kern)
+      // Match sheetRenderer.ts PNG sprite advance AND visual ink bounds (including negative bearings!)
       const scaledXHeight = effXHeightMm * PNG_MAX_SPRITE_SCALE_JITTER;
-      const rawRatio = token.glyph.width / token.glyph.refXHeightPx;
-      const bearingDelta = (token.glyph.leftBearing ?? 0) + (token.glyph.rightBearing ?? 0);
-      const naturalAdvMm = (rawRatio + bearingDelta) * scaledXHeight * widthScale;
+      const drawWMm = (token.glyph.width / token.glyph.refXHeightPx) * scaledXHeight * widthScale;
+      const lbMm = (token.glyph.leftBearing ?? 0) * scaledXHeight * widthScale;
+      const rbMm = (token.glyph.rightBearing ?? 0) * scaledXHeight * widthScale;
+      const drawStart = cursor + lbMm;
+      const drawEnd = drawStart + drawWMm;
+      if (drawStart < minInkX) minInkX = drawStart;
+      if (drawEnd > maxInkX) maxInkX = drawEnd;
       const isLast = i === tokens.length - 1;
       const intraKernMm = isLast ? 0 : letterSpacing * effXHeightMm * 0.58;
-      width += Math.max(effXHeightMm * 0.2, naturalAdvMm + intraKernMm);
+      cursor += Math.max(effXHeightMm * 0.2, drawWMm + lbMm + rbMm + intraKernMm);
     } else {
-      // Conservative estimate for procedural-symbol / cursive font fallback tokens
-      width += estimateTokenWidthMm(token, effXHeightMm * 1.03, widthScale, letterSpacing);
+      const heuristicW = estimateTokenWidthMm(token, effXHeightMm * 1.03, widthScale, letterSpacing);
+      let tokenW = heuristicW;
+      if (
+        !hasHandwrittenSymbolStroke(token.text) &&
+        options?.measureFallbackTextWidthMm
+      ) {
+        const measured = options.measureFallbackTextWidthMm({
+          text: token.text,
+          xHeightMm: effXHeightMm,
+          widthScale,
+          fontFamily: options.fallbackFontFamily ?? 'Caveat',
+          isBold: Boolean(options.isBoldFallback),
+        });
+        if (typeof measured === 'number' && Number.isFinite(measured) && measured > 0) {
+          tokenW = Math.max(heuristicW, measured);
+        }
+      }
+      if (cursor < minInkX) minInkX = cursor;
+      if (cursor + tokenW > maxInkX) maxInkX = cursor + tokenW;
+      cursor += tokenW;
       if (i < tokens.length - 1) {
-        width += letterSpacing * effXHeightMm * 0.42;
+        cursor += letterSpacing * effXHeightMm * 0.42;
       }
     }
   }
-  return width;
+
+  return {
+    advanceMm: cursor,
+    inkLeftExtentMm: Math.min(minInkX, -strikeLeftExtra),
+    inkRightExtentMm: Math.max(maxInkX, cursor + strikeRightExtra),
+  };
 }
 
 interface MeasuredWordPlan {
@@ -303,6 +384,7 @@ function measureWordWithTrajectorySpacing(params: {
   spanStyle: InlineSpanStyle;
   blockKind: BlockKind;
   inTableCell?: boolean;
+  isTableHeader?: boolean;
   wordScale?: number;
   exactTiltDeg?: number;
   tokenPlans?: TrajectoryTokenPlacement[];
@@ -311,6 +393,7 @@ function measureWordWithTrajectorySpacing(params: {
   belowU?: number;
   maxTiltDeg?: number;
   lockedChars?: ReadonlySet<string>;
+  measureFallbackTextWidthMm?: FallbackTextWidthMeasurer;
 }): MeasuredWordPlan {
   const {
     tokens,
@@ -323,6 +406,7 @@ function measureWordWithTrajectorySpacing(params: {
     spanStyle,
     blockKind,
     inTableCell = false,
+    isTableHeader = false,
     wordScale = 1.0,
     exactTiltDeg,
     tokenPlans,
@@ -331,12 +415,15 @@ function measureWordWithTrajectorySpacing(params: {
     belowU,
     maxTiltDeg,
     lockedChars,
+    measureFallbackTextWidthMm,
   } = params;
 
   const strikeLeftExtra = spanStyle === 'strike' ? STRIKE_LEFT_OVERHANG_MM : 0;
   const strikeRightExtra = spanStyle === 'strike' ? STRIKE_RIGHT_OVERHANG_MM : 0;
+  const isBoldFallback =
+    blockKind === 'heading1' || isTableHeader || bank.style.strokeWeight > 1.18;
 
-  const baseWidthMm = estimateWordWidthMm(
+  const fallbackBounds = estimateWordBoundsMm(
     tokens,
     xHeightMm,
     widthScale,
@@ -344,10 +431,16 @@ function measureWordWithTrajectorySpacing(params: {
     spanStyle,
     blockKind,
     inTableCell,
-    wordScale
+    wordScale,
+    {
+      fallbackFontFamily: bank.style.fallbackFontFamily,
+      isBoldFallback,
+      measureFallbackTextWidthMm,
+    }
   );
-  const fallbackLeftMm = -strikeLeftExtra;
-  const fallbackRightMm = baseWidthMm + strikeRightExtra;
+  const baseWidthMm = fallbackBounds.advanceMm;
+  const fallbackLeftMm = fallbackBounds.inkLeftExtentMm;
+  const fallbackRightMm = fallbackBounds.inkRightExtentMm;
   const fallbackFitsLeft =
     typeof minLeftOffsetMm !== 'number' ||
     !Number.isFinite(minLeftOffsetMm) ||
@@ -625,6 +718,32 @@ export interface ComposeDocumentOptions {
   enableCodexEngine?: boolean;
   /** Optional set of user-locked characters that must never be swapped for alternatives */
   lockedChars?: ReadonlySet<string>;
+  /** Optional real font width measurer (e.g. offscreen 2D canvas) so fallback words wrap before render */
+  measureFallbackTextWidthMm?: FallbackTextWidthMeasurer;
+}
+
+interface LocalStatsDelta {
+  totalWords: number;
+  ligaturesUsed: number;
+  wholeWordsUsed: number;
+  userGlyphTokens: number;
+  fallbackTokens: number;
+  reconstructed: Set<string>;
+  outsideBank: Set<string>;
+  hyphenatedWords: number;
+}
+
+function createEmptyStatsDelta(): LocalStatsDelta {
+  return {
+    totalWords: 0,
+    ligaturesUsed: 0,
+    wholeWordsUsed: 0,
+    userGlyphTokens: 0,
+    fallbackTokens: 0,
+    reconstructed: new Set<string>(),
+    outsideBank: new Set<string>(),
+    hyphenatedWords: 0,
+  };
 }
 
 export function composeHandwrittenDocument(
@@ -636,10 +755,11 @@ export function composeHandwrittenDocument(
 ): ComposeResult {
   const enableCodexEngine = options.enableCodexEngine !== false;
   const lockedChars = options.lockedChars;
+  const measureFallbackTextWidthMm = options.measureFallbackTextWidthMm;
   const blocks = parseConspectText(rawText);
   const index = buildGlyphIndex(bank.glyphs);
   const rng = createSeededRandom(seed);
-  const lastUsedIdByKey = new Map<string, string>();
+  let lastUsedIdByKey = new Map<string, string>();
   const style = bank.style;
 
   const lineStepMm = Math.max(4.0, paper.lineStepMm * style.lineHeightMultiplier);
@@ -658,6 +778,17 @@ export function composeHandwrittenDocument(
     outsideBank: new Set<string>(),
     hyphenatedWords: 0,
     tablesCount: 0,
+  };
+
+  const mergeStatsDelta = (delta: LocalStatsDelta) => {
+    stats.totalWords += delta.totalWords;
+    stats.ligaturesUsed += delta.ligaturesUsed;
+    stats.wholeWordsUsed += delta.wholeWordsUsed;
+    stats.userGlyphTokens += delta.userGlyphTokens;
+    stats.fallbackTokens += delta.fallbackTokens;
+    stats.hyphenatedWords += delta.hyphenatedWords;
+    for (const ch of delta.reconstructed) stats.reconstructed.add(ch);
+    for (const ch of delta.outsideBank) stats.outsideBank.add(ch);
   };
 
   let currentPageNumber = 1;
@@ -683,54 +814,33 @@ export function composeHandwrittenDocument(
       lockedChars,
     });
     for (const c of lineConflicts) {
-      diagnostics.push({
-        code: 'interline-loop-conflict',
-        pageNumber: currentPageNumber,
-        side: currentGeo.side,
-        scope: 'line',
-        lineIndex: c.lineIndex,
-        wordText: c.wordText,
-        overflowMm: c.maxOverlapMm,
-        naturalDropMm: c.naturalDropMm,
-        message: `Стр. ${currentPageNumber}: нижняя петля «${c.wordText}» сохраняет естественную форму с межстрочным касанием (${c.maxOverlapMm.toFixed(2)} мм)`,
-      });
-    }
-
-    const cellLineStepForResolve = Math.max(4.4, lineStepMm * 0.92);
-    for (const table of currentTables) {
-      for (const row of table.rows) {
-        const cellXHeight = style.xHeightMm * (row.isHeader ? 0.92 : 0.88);
-        const cellMinGapMm = cellXHeight * Math.max(0.55, style.wordSpacing * 0.58);
-        const cellBottomMm = row.topYMm + row.heightMm - 0.5;
-        for (const cell of row.cells) {
-          const cellBounds = computeIndependentCellBoundsMm(cell.xMm, cell.widthMm);
-          const cellConflicts = resolveInterlineLoopsForLines({
-            lines: cell.lines,
-            bank,
-            enableCodexEngine,
-            baseXHeightMm: cellXHeight,
-            lineStepMm: cellLineStepForResolve,
-            inTableCell: true,
-            containerBottomMm: cellBottomMm,
-            hardLeftMm: cellBounds.hardLeftMm,
-            hardRightMm: cellBounds.hardRightMm,
-            minWordGapMm: cellMinGapMm,
-            lockedChars,
-          });
-          for (const c of cellConflicts) {
-            diagnostics.push({
-              code: 'interline-loop-conflict',
-              pageNumber: currentPageNumber,
-              side: currentGeo.side,
-              scope: 'table-cell',
-              lineIndex: c.lineIndex,
-              wordText: c.wordText,
-              overflowMm: c.maxOverlapMm,
-              naturalDropMm: c.naturalDropMm,
-              message: `Стр. ${currentPageNumber} (таблица): нижняя петля «${c.wordText}» имеет касание (${c.maxOverlapMm.toFixed(2)} мм)`,
-            });
-          }
-        }
+      if (c.bottomOverflowMm > 0) {
+        diagnostics.push({
+          code: 'output-bounds-overflow',
+          pageNumber: currentPageNumber,
+          side: currentGeo.side,
+          scope: 'line',
+          lineIndex: c.lineIndex,
+          wordText: c.wordText,
+          overflowMm: c.bottomOverflowMm,
+          naturalDropMm: c.naturalDropMm,
+          reason: 'bottom-edge-overflow',
+          message: `Стр. ${currentPageNumber}: нижняя петля «${c.wordText}» выходит за нижнюю границу листа (${c.bottomOverflowMm.toFixed(2)} мм)`,
+        });
+      }
+      if (c.nextLineOverlapMm > 0) {
+        diagnostics.push({
+          code: 'interline-loop-conflict',
+          pageNumber: currentPageNumber,
+          side: currentGeo.side,
+          scope: 'line',
+          lineIndex: c.lineIndex,
+          wordText: c.wordText,
+          overflowMm: c.nextLineOverlapMm,
+          naturalDropMm: c.naturalDropMm,
+          reason: 'next-line-overlap',
+          message: `Стр. ${currentPageNumber}: нижняя петля «${c.wordText}» сохраняет естественную форму с межстрочным касанием (${c.nextLineOverlapMm.toFixed(2)} мм)`,
+        });
       }
     }
 
@@ -761,7 +871,11 @@ export function composeHandwrittenDocument(
     }
   };
 
-  /** Wraps cell spans cleanly inside a single table column box */
+  /**
+   * Wraps cell spans cleanly inside a single table column box.
+   * Pure wrt diagnostics and stats: writes to local sinks so discarded pre-layouts before page breaks
+   * NEVER leak diagnostics or double-count stats on the old page.
+   */
   const composeCellLines = (
     cellSpans: TextSpan[],
     cellLeftMm: number,
@@ -769,7 +883,10 @@ export function composeHandwrittenDocument(
     firstBaselineYMm: number,
     cellLineStepMm: number,
     isHeader: boolean,
-    baseLineIdx: number
+    baseLineIdx: number,
+    localDiagnostics: LayoutDiagnostic[],
+    localStats: LocalStatsDelta,
+    localLastUsed: Map<string, string>
   ): ComposedLine[] => {
     const atoms = tokenizeSpans(cellSpans);
     if (atoms.length === 0) return [];
@@ -807,6 +924,7 @@ export function composeHandwrittenDocument(
         cellXHeight * Math.max(0.55, style.wordSpacing * 0.58);
       let cursorX = startX;
       let prevWordAdvanceEndMm = -1;
+      let prevWordInkRightEndMm = -1;
       const placedWords: PlacedWord[] = [];
 
       while (queue.length > 0) {
@@ -839,7 +957,7 @@ export function composeHandwrittenDocument(
         wordDyn.crossedOutPrefix = undefined;
 
         const matchedTokens =
-          next.pinnedTokens ?? matchWordToGlyphs(next.text, index, lastUsedIdByKey, rng);
+          next.pinnedTokens ?? matchWordToGlyphs(next.text, index, localLastUsed, rng);
         const isCellTrajectory =
           enableCodexEngine &&
           bank.useTrajectories !== false &&
@@ -851,6 +969,11 @@ export function composeHandwrittenDocument(
             : sampleTrajectoryTokenPlans(matchedTokens.length, wordDyn.inkOpacity, rng)
           : undefined;
         const cellWordTiltDeg = wordDyn.tiltDeg * 0.55;
+
+        const minWordInkLeftWorldMm =
+          prevWordInkRightEndMm >= 0 && !next.attachedToPrev
+            ? Math.max(cellHardLeftMm, prevWordInkRightEndMm + MIN_INK_TO_INK_GAP_MM)
+            : cellHardLeftMm;
 
         let wordStartXMm = baseWordStartXMm;
         let remMm = cellMaxRightMm - wordStartXMm;
@@ -865,39 +988,42 @@ export function composeHandwrittenDocument(
           spanStyle: next.style,
           blockKind: cellBlockKind,
           inTableCell: true,
+          isTableHeader: isHeader,
           wordScale: wordDyn.scaleJitter,
           exactTiltDeg: cellWordTiltDeg,
           tokenPlans: cellTokenPlans,
-          minLeftOffsetMm: cellHardLeftMm - wordStartXMm,
+          minLeftOffsetMm: minWordInkLeftWorldMm - wordStartXMm,
           maxWidthBudgetMm: remMm,
           lockedChars,
+          measureFallbackTextWidthMm,
         });
 
-        // If leftward ink overhang crosses cellHardLeftMm, shift word origin right and re-verify fit
-        if (!measuredCell.fitsLeftBound) {
-          const leftDeficitMm = cellHardLeftMm - (wordStartXMm + measuredCell.inkLeftExtentMm);
-          if (leftDeficitMm > 1e-6) {
-            wordStartXMm += leftDeficitMm;
-            remMm = cellMaxRightMm - wordStartXMm;
-            measuredCell = measureWordWithTrajectorySpacing({
-              tokens: matchedTokens,
-              bank,
-              enableCodexEngine,
-              xHeightMm: cellXHeight,
-              widthScale: lineDyn.effectiveWidthScale,
-              letterSpacing: style.letterSpacing,
-              lineStepMm: cellLineStepMm,
-              spanStyle: next.style,
-              blockKind: cellBlockKind,
-              inTableCell: true,
-              wordScale: wordDyn.scaleJitter,
-              exactTiltDeg: cellWordTiltDeg,
-              tokenPlans: cellTokenPlans,
-              minLeftOffsetMm: cellHardLeftMm - wordStartXMm,
-              maxWidthBudgetMm: remMm,
-              lockedChars,
-            });
-          }
+        // If leftward ink overhang crosses cellHardLeftMm OR violates ink-to-ink gap against prev word,
+        // shift word origin right and re-verify fit BEFORE deciding whether to wrap!
+        const leftDeficitMm = minWordInkLeftWorldMm - (wordStartXMm + measuredCell.inkLeftExtentMm);
+        if (leftDeficitMm > 1e-6) {
+          wordStartXMm += leftDeficitMm;
+          remMm = cellMaxRightMm - wordStartXMm;
+          measuredCell = measureWordWithTrajectorySpacing({
+            tokens: matchedTokens,
+            bank,
+            enableCodexEngine,
+            xHeightMm: cellXHeight,
+            widthScale: lineDyn.effectiveWidthScale,
+            letterSpacing: style.letterSpacing,
+            lineStepMm: cellLineStepMm,
+            spanStyle: next.style,
+            blockKind: cellBlockKind,
+            inTableCell: true,
+            isTableHeader: isHeader,
+            wordScale: wordDyn.scaleJitter,
+            exactTiltDeg: cellWordTiltDeg,
+            tokenPlans: cellTokenPlans,
+            minLeftOffsetMm: minWordInkLeftWorldMm - wordStartXMm,
+            maxWidthBudgetMm: remMm,
+            lockedChars,
+            measureFallbackTextWidthMm,
+          });
         }
 
         const wordW = measuredCell.widthMm;
@@ -924,7 +1050,7 @@ export function composeHandwrittenDocument(
             cellHardLeftMm - actualLeftEdge
           );
           if (overflowMm > 1e-4) {
-            diagnostics.push({
+            localDiagnostics.push({
               code: 'indivisible-char-overflow',
               pageNumber: currentPageNumber,
               side: currentGeo.side,
@@ -934,6 +1060,7 @@ export function composeHandwrittenDocument(
               requiredWidthMm: Number(requiredWidthMm.toFixed(3)),
               availableWidthMm: Number(cellHardWidthMm.toFixed(3)),
               overflowMm: Number(overflowMm.toFixed(3)),
+              reason: 'indivisible-char-wider-than-cell',
               message: `Стр. ${currentPageNumber} (ячейка таблицы): неделимый символ «${next.text}» (${requiredWidthMm.toFixed(1)} мм) шире ячейки (${cellHardWidthMm.toFixed(1)} мм)`,
             });
           }
@@ -948,7 +1075,7 @@ export function composeHandwrittenDocument(
             const split = splitRussianWordForWidth(
               next.text,
               (candidate) => {
-                const ct = matchWordToGlyphs(candidate, index, new Map(lastUsedIdByKey), () => 0.5);
+                const ct = matchWordToGlyphs(candidate, index, new Map(localLastUsed), () => 0.5);
                 const candIsTraj =
                   enableCodexEngine &&
                   bank.useTrajectories !== false &&
@@ -972,12 +1099,14 @@ export function composeHandwrittenDocument(
                   spanStyle: next.style,
                   blockKind: cellBlockKind,
                   inTableCell: true,
+                  isTableHeader: isHeader,
                   wordScale: splitDynamics.scaleJitter,
                   exactTiltDeg: cellWordTiltDeg,
                   tokenPlans: candPlans,
-                  minLeftOffsetMm: cellHardLeftMm - wordStartXMm,
+                  minLeftOffsetMm: minWordInkLeftWorldMm - wordStartXMm,
                   maxWidthBudgetMm: remMm,
                   lockedChars,
+                  measureFallbackTextWidthMm,
                 });
                 if (!candMeasured.fitsLeftBound || !candMeasured.fitsRightBound) return Infinity;
                 const candFit = Math.max(candMeasured.widthMm, candMeasured.inkRightExtentMm);
@@ -990,7 +1119,7 @@ export function composeHandwrittenDocument(
             );
             if (split) {
               const verified = verifiedCandidates.get(split[0]);
-              stats.hyphenatedWords++;
+              localStats.hyphenatedWords++;
               queue.shift();
               queue.unshift({ text: split[1], style: next.style, isSpace: false });
               queue.unshift({
@@ -1010,16 +1139,16 @@ export function composeHandwrittenDocument(
         queue.shift();
 
         const finalCellTokens = measuredCell.tokens;
-        if (!next.attachedToPrev) stats.totalWords++;
+        if (!next.attachedToPrev) localStats.totalWords++;
         for (const t of finalCellTokens) {
           if (t.glyph) {
-            stats.userGlyphTokens++;
-            if (t.glyph.id?.startsWith('draw-')) stats.reconstructed.add(t.text);
-            if (t.kind === 'word') stats.wholeWordsUsed++;
-            else if (t.kind === 'ligature') stats.ligaturesUsed++;
+            localStats.userGlyphTokens++;
+            if (t.glyph.id?.startsWith('draw-')) localStats.reconstructed.add(t.text);
+            if (t.kind === 'word') localStats.wholeWordsUsed++;
+            else if (t.kind === 'ligature') localStats.ligaturesUsed++;
           } else {
-            stats.fallbackTokens++;
-            stats.outsideBank.add(t.text);
+            localStats.fallbackTokens++;
+            localStats.outsideBank.add(t.text);
           }
         }
 
@@ -1048,6 +1177,10 @@ export function composeHandwrittenDocument(
             : {}),
         });
         prevWordAdvanceEndMm = wordStartXMm + wordW;
+        prevWordInkRightEndMm = Math.max(
+          prevWordAdvanceEndMm,
+          wordStartXMm + measuredCell.inkRightExtentMm
+        );
         cursorX = prevWordAdvanceEndMm;
       }
 
@@ -1055,6 +1188,7 @@ export function composeHandwrittenDocument(
         lineIndex: baseLineIdx + localLine,
         blockKind: cellBlockKind,
         baselineYMm: firstBaselineYMm + localLine * cellLineStepMm,
+        lineStepMm: cellLineStepMm,
         leftXMm: startX,
         hardLeftMm: cellHardLeftMm,
         hardRightMm: cellHardRightMm,
@@ -1089,6 +1223,7 @@ export function composeHandwrittenDocument(
           lineIndex: lineIdx,
           blockKind: 'blank',
           baselineYMm: paper.marginTopMm + lineIdx * lineStepMm,
+          lineStepMm,
           leftXMm: blankBounds.hardLeftMm,
           hardLeftMm: blankBounds.hardLeftMm,
           hardRightMm: blankBounds.hardRightMm,
@@ -1121,7 +1256,10 @@ export function composeHandwrittenDocument(
       let activeTableLeftMm = initPageBounds.hardLeftMm + initInsetMm;
       let activeTableWidthMm = Math.max(0, initSpanMm - initInsetMm * 2);
       let activeColWidthsMm = computeTableColumnWidths(tableRowsData, activeTableWidthMm);
-      let activeTableTopMm = paper.marginTopMm + nextLineSlot * lineStepMm - lineStepMm * 0.65;
+      let activeTableTopMm = Math.max(
+        paper.marginTopMm,
+        paper.marginTopMm + nextLineSlot * lineStepMm - lineStepMm * 0.65
+      );
 
       const flushActiveTable = () => {
         if (activeTableRows.length === 0) return;
@@ -1131,6 +1269,7 @@ export function composeHandwrittenDocument(
           topYMm: activeTableTopMm,
           widthMm: activeTableWidthMm,
           heightMm: totalH,
+          cellLineStepMm,
           colWidthsMm: activeColWidthsMm,
           rows: activeTableRows,
         });
@@ -1142,7 +1281,20 @@ export function composeHandwrittenDocument(
         rowIdx: number,
         rowTopYMm: number,
         baseSlot: number
-      ): { composedRow: ComposedTableRow; slotsUsed: number } => {
+      ): {
+        composedRow: ComposedTableRow;
+        slotsUsed: number;
+        rowDiagnostics: LayoutDiagnostic[];
+        rowStats: LocalStatsDelta;
+        nextLastUsed: Map<string, string>;
+        minInkYMm: number;
+        maxInkYMm: number;
+      } => {
+        const rowDiagnostics: LayoutDiagnostic[] = [];
+        const rowStats = createEmptyStatsDelta();
+        const localLastUsed = new Map(lastUsedIdByKey);
+        const cellXHeight = style.xHeightMm * (rowData.isHeader ? 0.92 : 0.88);
+        const cellMinGapMm = cellXHeight * Math.max(0.55, style.wordSpacing * 0.58);
         const cells: ComposedTableCell[] = [];
         let colX = activeTableLeftMm;
         let maxCellLines = 1;
@@ -1157,7 +1309,10 @@ export function composeHandwrittenDocument(
             firstBaseline,
             cellLineStepMm,
             rowData.isHeader,
-            baseSlot
+            baseSlot,
+            rowDiagnostics,
+            rowStats,
+            localLastUsed
           );
           maxCellLines = Math.max(maxCellLines, cellLines.length || 1);
           cells.push({
@@ -1169,11 +1324,84 @@ export function composeHandwrittenDocument(
           colX += colW;
         }
 
-        const heightMm =
+        // Measure exact world vertical ink bounds BEFORE top adjustment (pen radius, tilt, sup/sub, baselineOffset)
+        const measureRowInkYBounds = () => {
+          let minY = Infinity;
+          let maxY = -Infinity;
+          for (const cell of cells) {
+            for (const cLine of cell.lines) {
+              for (const w of cLine.words) {
+                const geom = buildWordWorldGeometryMm({
+                  word: w,
+                  line: cLine,
+                  bank,
+                  baseXHeightMm: cellXHeight,
+                  lineStepMm: cellLineStepMm,
+                  inTableCell: true,
+                });
+                if (geom.minY < minY) minY = geom.minY;
+                if (geom.maxY > maxY) maxY = geom.maxY;
+              }
+            }
+          }
+          return { minY, maxY };
+        };
+
+        const initialInkY = measureRowInkYBounds();
+        if (Number.isFinite(initialInkY.minY) && initialInkY.minY < rowTopYMm + CELL_TOP_INK_PAD_MM) {
+          const topShiftMm = rowTopYMm + CELL_TOP_INK_PAD_MM - initialInkY.minY;
+          for (const cell of cells) {
+            for (const cLine of cell.lines) {
+              cLine.baselineYMm += topShiftMm;
+            }
+          }
+        }
+
+        // Resolve cell-internal interline loops (with open bottom so natural loops are never clipped by arbitrary cell height)
+        for (const cell of cells) {
+          const cellBounds = computeIndependentCellBoundsMm(cell.xMm, cell.widthMm);
+          const cellConflicts = resolveInterlineLoopsForLines({
+            lines: cell.lines,
+            bank,
+            enableCodexEngine,
+            baseXHeightMm: cellXHeight,
+            lineStepMm: cellLineStepMm,
+            inTableCell: true,
+            containerBottomMm: Infinity,
+            hardLeftMm: cellBounds.hardLeftMm,
+            hardRightMm: cellBounds.hardRightMm,
+            minWordGapMm: cellMinGapMm,
+            lockedChars,
+          });
+          for (const c of cellConflicts) {
+            if (c.nextLineOverlapMm > 0) {
+              rowDiagnostics.push({
+                code: 'interline-loop-conflict',
+                pageNumber: currentPageNumber,
+                side: currentGeo.side,
+                scope: 'table-cell',
+                lineIndex: c.lineIndex,
+                wordText: c.wordText,
+                overflowMm: c.nextLineOverlapMm,
+                naturalDropMm: c.naturalDropMm,
+                reason: 'next-line-overlap',
+                message: `Стр. ${currentPageNumber} (таблица): нижняя петля «${c.wordText}» имеет межстрочное касание (${c.nextLineOverlapMm.toFixed(2)} мм)`,
+              });
+            }
+          }
+        }
+
+        // Measure FINAL vertical ink bounds AFTER top shift & interline resolution -> size row height from FINAL geometry!
+        const finalInkY = measureRowInkYBounds();
+        const baseHeightMm =
           cellTopPadMm +
           (maxCellLines - 1) * cellLineStepMm +
           style.xHeightMm * 1.25 +
           cellBottomPadMm;
+        const requiredBottomHeightMm = Number.isFinite(finalInkY.maxY)
+          ? finalInkY.maxY - rowTopYMm + CELL_BOTTOM_INK_PAD_MM
+          : 0;
+        const heightMm = Math.max(baseHeightMm, requiredBottomHeightMm);
         const slotsUsed = Math.max(1, Math.ceil(heightMm / lineStepMm));
 
         return {
@@ -1185,50 +1413,99 @@ export function composeHandwrittenDocument(
             cells,
           },
           slotsUsed,
+          rowDiagnostics,
+          rowStats,
+          nextLastUsed: localLastUsed,
+          minInkYMm: finalInkY.minY,
+          maxInkYMm: finalInkY.maxY,
         };
+      };
+
+      const commitRowPlan = (
+        plan: ReturnType<typeof layoutSingleRow>,
+        pageBottomLimitMm: number
+      ) => {
+        activeTableRows.push(plan.composedRow);
+        for (const d of plan.rowDiagnostics) diagnostics.push(d);
+        mergeStatsDelta(plan.rowStats);
+        lastUsedIdByKey = plan.nextLastUsed;
+
+        // Explicitly diagnose if row/ink STILL exceeds page output bounds (e.g. row taller than usable page)
+        const rowBottomMm = plan.composedRow.topYMm + plan.composedRow.heightMm;
+        const worstBottomMm = Math.max(
+          rowBottomMm,
+          Number.isFinite(plan.maxInkYMm) ? plan.maxInkYMm : rowBottomMm
+        );
+        const bottomOverflowMm = worstBottomMm - pageBottomLimitMm;
+        if (bottomOverflowMm > 0.02) {
+          const tallerThanPage = plan.composedRow.heightMm > usableHeightMm + 0.02;
+          const firstWord =
+            plan.composedRow.cells
+              .flatMap((c) => c.lines)
+              .flatMap((l) => l.words)
+              .find((w) => w.text)?.text ?? `строка ${plan.composedRow.rowIndex + 1}`;
+          diagnostics.push({
+            code: 'output-bounds-overflow',
+            pageNumber: currentPageNumber,
+            side: currentGeo.side,
+            scope: 'table-cell',
+            lineIndex: nextLineSlot,
+            wordText: firstWord,
+            overflowMm: Number(bottomOverflowMm.toFixed(3)),
+            reason: tallerThanPage ? 'row-taller-than-page' : 'bottom-edge-overflow',
+            message: tallerThanPage
+              ? `Стр. ${currentPageNumber} (таблица): строка таблицы выше рабочей области листа (+${bottomOverflowMm.toFixed(2)} мм)`
+              : `Стр. ${currentPageNumber} (таблица): строка таблицы выходит за нижнюю границу листа (+${bottomOverflowMm.toFixed(2)} мм)`,
+          });
+        }
       };
 
       let cursorYMm = activeTableTopMm;
 
       for (let rIdx = 0; rIdx < tableRowsData.length; rIdx++) {
         const rowData = tableRowsData[rIdx];
-        // Pre-layout row to measure its exact height before deciding page split
-        let { composedRow, slotsUsed } = layoutSingleRow(rowData, rIdx, cursorYMm, nextLineSlot);
+        // Pre-layout row without committing diagnostics/stats to measure exact FINAL height
+        let rowPlan = layoutSingleRow(rowData, rIdx, cursorYMm, nextLineSlot);
+        let activePageBounds = computeIndependentPageBoundsMm(paper, currentPageNumber);
+        let pageBottomLimitMm = activePageBounds.containerBottomMm;
 
-        const pageBottomLimitMm = paper.heightMm - paper.marginBottomMm + 1.5;
         if (
-          cursorYMm + composedRow.heightMm > pageBottomLimitMm &&
+          (cursorYMm + rowPlan.composedRow.heightMm > pageBottomLimitMm + 0.02 ||
+            (Number.isFinite(rowPlan.maxInkYMm) && rowPlan.maxInkYMm > pageBottomLimitMm + 0.02)) &&
           (activeTableRows.length > 0 || nextLineSlot > 0)
         ) {
+          // Discard tentative row & its diagnostics cleanly (zero leaks onto old page!)
           flushActiveTable();
           pushPage();
 
           // Recompute geometry for new page (front/back mirrored margins + punch-hole safe zone!)
-          const nextPageBounds = computeIndependentPageBoundsMm(paper, currentPageNumber);
-          const nextSpanMm = Math.max(0, nextPageBounds.hardRightMm - nextPageBounds.hardLeftMm);
+          activePageBounds = computeIndependentPageBoundsMm(paper, currentPageNumber);
+          pageBottomLimitMm = activePageBounds.containerBottomMm;
+          const nextSpanMm = Math.max(0, activePageBounds.hardRightMm - activePageBounds.hardLeftMm);
           const nextInsetMm = nextSpanMm > 2.0 ? 0.5 : 0;
-          activeTableLeftMm = nextPageBounds.hardLeftMm + nextInsetMm;
+          activeTableLeftMm = activePageBounds.hardLeftMm + nextInsetMm;
           activeTableWidthMm = Math.max(0, nextSpanMm - nextInsetMm * 2);
           activeColWidthsMm = computeTableColumnWidths(tableRowsData, activeTableWidthMm);
-          activeTableTopMm = paper.marginTopMm - lineStepMm * 0.65;
+          activeTableTopMm = paper.marginTopMm;
           cursorYMm = activeTableTopMm;
 
-          // Repeat table header row automatically on continued page
+          // Repeat table header row automatically on continued page (only if header fits reasonably)
           if (headerRowData && rIdx > 0) {
             const rep = layoutSingleRow(headerRowData, 0, cursorYMm, nextLineSlot);
-            activeTableRows.push(rep.composedRow);
-            cursorYMm += rep.composedRow.heightMm;
-            nextLineSlot += rep.slotsUsed;
+            if (rep.composedRow.heightMm <= usableHeightMm * 0.45) {
+              commitRowPlan(rep, pageBottomLimitMm);
+              cursorYMm += rep.composedRow.heightMm;
+              nextLineSlot += rep.slotsUsed;
+            }
           }
 
-          const relaid = layoutSingleRow(rowData, rIdx, cursorYMm, nextLineSlot);
-          composedRow = relaid.composedRow;
-          slotsUsed = relaid.slotsUsed;
+          // Re-layout row ONCE on the fresh page (guarantees finite termination even for oversized rows!)
+          rowPlan = layoutSingleRow(rowData, rIdx, cursorYMm, nextLineSlot);
         }
 
-        activeTableRows.push(composedRow);
-        cursorYMm += composedRow.heightMm;
-        nextLineSlot += slotsUsed;
+        commitRowPlan(rowPlan, pageBottomLimitMm);
+        cursorYMm += rowPlan.composedRow.heightMm;
+        nextLineSlot += rowPlan.slotsUsed;
       }
 
       flushActiveTable();
@@ -1292,6 +1569,7 @@ export function composeHandwrittenDocument(
         style.xHeightMm * Math.max(0.55, style.wordSpacing * 0.72);
       let cursorX = lineStartMm;
       let prevWordAdvanceEndMm = -1;
+      let prevWordInkRightEndMm = -1;
       const placedWords: PlacedWord[] = [];
 
       while (queue.length > 0) {
@@ -1334,6 +1612,11 @@ export function composeHandwrittenDocument(
             : sampleTrajectoryTokenPlans(matchedTokens.length, wordDyn.inkOpacity, rng)
           : undefined;
 
+        const minWordInkLeftWorldMm =
+          prevWordInkRightEndMm >= 0 && !next.attachedToPrev
+            ? Math.max(hardLeftMm, prevWordInkRightEndMm + MIN_INK_TO_INK_GAP_MM)
+            : hardLeftMm;
+
         let wordStartXMm = baseWordStartXMm;
         let remainingMm = lineLimitRightMm - wordStartXMm;
         let measuredLine = measureWordWithTrajectorySpacing({
@@ -1350,36 +1633,37 @@ export function composeHandwrittenDocument(
           wordScale: wordDyn.scaleJitter,
           exactTiltDeg: wordDyn.tiltDeg,
           tokenPlans: lineTokenPlans,
-          minLeftOffsetMm: hardLeftMm - wordStartXMm,
+          minLeftOffsetMm: minWordInkLeftWorldMm - wordStartXMm,
           maxWidthBudgetMm: remainingMm,
           lockedChars,
+          measureFallbackTextWidthMm,
         });
 
-        // If leftward ink overhang (or strike overhang) crosses hardLeftMm, shift origin right and re-verify
-        if (!measuredLine.fitsLeftBound) {
-          const leftDeficitMm = hardLeftMm - (wordStartXMm + measuredLine.inkLeftExtentMm);
-          if (leftDeficitMm > 1e-6) {
-            wordStartXMm += leftDeficitMm;
-            remainingMm = lineLimitRightMm - wordStartXMm;
-            measuredLine = measureWordWithTrajectorySpacing({
-              tokens: matchedTokens,
-              bank,
-              enableCodexEngine,
-              xHeightMm: style.xHeightMm,
-              widthScale: lineDyn.effectiveWidthScale,
-              letterSpacing: style.letterSpacing,
-              lineStepMm,
-              spanStyle: next.style,
-              blockKind: block.kind,
-              inTableCell: false,
-              wordScale: wordDyn.scaleJitter,
-              exactTiltDeg: wordDyn.tiltDeg,
-              tokenPlans: lineTokenPlans,
-              minLeftOffsetMm: hardLeftMm - wordStartXMm,
-              maxWidthBudgetMm: remainingMm,
-              lockedChars,
-            });
-          }
+        // If leftward ink overhang (or strike overhang) crosses hardLeftMm OR violates ink-to-ink gap
+        // against the preceding word (including PNG/font visual overhang), shift origin right and re-verify!
+        const leftDeficitMm = minWordInkLeftWorldMm - (wordStartXMm + measuredLine.inkLeftExtentMm);
+        if (leftDeficitMm > 1e-6) {
+          wordStartXMm += leftDeficitMm;
+          remainingMm = lineLimitRightMm - wordStartXMm;
+          measuredLine = measureWordWithTrajectorySpacing({
+            tokens: matchedTokens,
+            bank,
+            enableCodexEngine,
+            xHeightMm: style.xHeightMm,
+            widthScale: lineDyn.effectiveWidthScale,
+            letterSpacing: style.letterSpacing,
+            lineStepMm,
+            spanStyle: next.style,
+            blockKind: block.kind,
+            inTableCell: false,
+            wordScale: wordDyn.scaleJitter,
+            exactTiltDeg: wordDyn.tiltDeg,
+            tokenPlans: lineTokenPlans,
+            minLeftOffsetMm: minWordInkLeftWorldMm - wordStartXMm,
+            maxWidthBudgetMm: remainingMm,
+            lockedChars,
+            measureFallbackTextWidthMm,
+          });
         }
 
         let wordWidthMm = measuredLine.widthMm;
@@ -1416,6 +1700,7 @@ export function composeHandwrittenDocument(
               requiredWidthMm: Number(requiredWidthMm.toFixed(3)),
               availableWidthMm: Number(hardSpanMm.toFixed(3)),
               overflowMm: Number(overflowMm.toFixed(3)),
+              reason: 'indivisible-char-wider-than-line',
               message: `Стр. ${currentPageNumber}: неделимый символ «${next.text}» (${requiredWidthMm.toFixed(1)} мм) шире рабочей строки (${hardSpanMm.toFixed(1)} мм)`,
             });
           }
@@ -1463,9 +1748,10 @@ export function composeHandwrittenDocument(
                   wordScale: splitDynamics.scaleJitter,
                   exactTiltDeg: splitDynamics.tiltDeg,
                   tokenPlans: candPlans,
-                  minLeftOffsetMm: hardLeftMm - wordStartXMm,
+                  minLeftOffsetMm: minWordInkLeftWorldMm - wordStartXMm,
                   maxWidthBudgetMm: remainingMm,
                   lockedChars,
+                  measureFallbackTextWidthMm,
                 });
                 if (!candMeasured.fitsLeftBound || !candMeasured.fitsRightBound) return Infinity;
                 const candFit = Math.max(candMeasured.widthMm, candMeasured.inkRightExtentMm);
@@ -1523,7 +1809,10 @@ export function composeHandwrittenDocument(
           const slipTokenPlans = slipIsTraj
             ? sampleTrajectoryTokenPlans(slipTokens.length, slipDynamics.inkOpacity, rng)
             : undefined;
-          const slipStartXMm = Math.max(wordStartXMm, hardLeftMm + STRIKE_LEFT_OVERHANG_MM);
+          const slipStartXMm = Math.max(
+            wordStartXMm,
+            minWordInkLeftWorldMm + STRIKE_LEFT_OVERHANG_MM
+          );
           const slipRemMm = lineLimitRightMm - slipStartXMm;
           const slipBudgetMm = Math.max(0, slipRemMm - lineFitW - style.xHeightMm * 0.95);
           const slipMeasured = measureWordWithTrajectorySpacing({
@@ -1540,15 +1829,20 @@ export function composeHandwrittenDocument(
             wordScale: slipDynamics.scaleJitter,
             exactTiltDeg: slipDynamics.tiltDeg,
             tokenPlans: slipTokenPlans,
-            minLeftOffsetMm: hardLeftMm - slipStartXMm,
+            minLeftOffsetMm: minWordInkLeftWorldMm - slipStartXMm,
             maxWidthBudgetMm: slipBudgetMm,
             lockedChars,
+            measureFallbackTextWidthMm,
           });
           const slipWidth = slipMeasured.widthMm;
           const slipOuterRightMm = Math.max(slipWidth + STRIKE_RIGHT_OVERHANG_MM, slipMeasured.inkRightExtentMm);
           const postSlipStartXMm = Math.max(
             slipStartXMm + slipOuterRightMm + style.xHeightMm * 0.95,
             slipStartXMm + slipWidth + lineMinWordGapMm
+          );
+          const postSlipMinLeftWorldMm = Math.max(
+            hardLeftMm,
+            slipStartXMm + slipOuterRightMm + MIN_INK_TO_INK_GAP_MM
           );
           const postSlipRemMm = lineLimitRightMm - postSlipStartXMm;
           const postSlipMainMeasured = measureWordWithTrajectorySpacing({
@@ -1565,18 +1859,20 @@ export function composeHandwrittenDocument(
             wordScale: wordDyn.scaleJitter,
             exactTiltDeg: wordDyn.tiltDeg,
             tokenPlans: lineTokenPlans,
-            minLeftOffsetMm: hardLeftMm - postSlipStartXMm,
+            minLeftOffsetMm: postSlipMinLeftWorldMm - postSlipStartXMm,
             maxWidthBudgetMm: postSlipRemMm,
             lockedChars,
+            measureFallbackTextWidthMm,
           });
 
           if (
             slipMeasured.fitsLeftBound &&
             slipMeasured.fitsRightBound &&
-            slipStartXMm + slipMeasured.inkLeftExtentMm >= hardLeftMm - 1e-6 &&
+            slipStartXMm + slipMeasured.inkLeftExtentMm >= minWordInkLeftWorldMm - 1e-6 &&
             slipStartXMm + slipOuterRightMm <= lineLimitRightMm + 1e-6 &&
             postSlipMainMeasured.fitsLeftBound &&
             postSlipMainMeasured.fitsRightBound &&
+            postSlipStartXMm + postSlipMainMeasured.inkLeftExtentMm >= postSlipMinLeftWorldMm - 1e-6 &&
             Math.max(postSlipMainMeasured.widthMm, postSlipMainMeasured.inkRightExtentMm) <=
               postSlipRemMm + 1e-6
           ) {
@@ -1652,6 +1948,10 @@ export function composeHandwrittenDocument(
             : {}),
         });
         prevWordAdvanceEndMm = placedWordXMm + wordWidthMm;
+        prevWordInkRightEndMm = Math.max(
+          prevWordAdvanceEndMm,
+          placedWordXMm + measuredLine.inkRightExtentMm
+        );
         cursorX = prevWordAdvanceEndMm;
       }
 
@@ -1659,6 +1959,7 @@ export function composeHandwrittenDocument(
         lineIndex: lineIdx,
         blockKind: block.kind,
         baselineYMm: paper.marginTopMm + lineIdx * lineStepMm,
+        lineStepMm,
         leftXMm: lineStartMm,
         hardLeftMm,
         hardRightMm,
