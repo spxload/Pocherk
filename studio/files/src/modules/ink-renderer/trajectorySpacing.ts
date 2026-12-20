@@ -100,6 +100,8 @@ export interface WordTrajectorySpacingResult {
   unresolvedPairIndices: number[];
   /** Records of any contextual form selections made in B/C trajectory mode (even without collisions) */
   contextualSwaps?: ContextualGlyphSwapRecord[];
+  /** Number of expensive whole-word plan() evaluations performed in contextual selection (Step 3C) */
+  contextPlanEvals?: number;
 }
 
 type PlacedTrajectoryGlyph = ReturnType<typeof place>;
@@ -949,6 +951,7 @@ function zeroResult(
     unresolvedConflict: false,
     unresolvedPairIndices: [],
     contextualSwaps: [],
+    contextPlanEvals: 0,
   };
 }
 
@@ -967,54 +970,157 @@ function cloneResult(r: WordTrajectorySpacingResult): WordTrajectorySpacingResul
 export interface GlyphBodySlantEstimate {
   /** Forward-leaning slant in degrees (+ = right/italic lean, - = backward lean, 0 = upright) */
   slantDeg: number;
-  /** True only when the glyph has sufficient coherent vertical stem strokes to determine slant reliably */
+  /** True only when the glyph has sufficient coherent, straight vertical stem strokes */
   reliable: boolean;
+  /** Weighted RMS angular spread around mean slant (deg); low on coherent stems, high on circles/X-shapes */
+  angularSpreadDeg?: number;
+  /** Accumulated physical vertical stem span in refXHeight=40 units */
+  stemWeightU?: number;
 }
 
 const glyphSlantCache = new WeakMap<GlyphSample, GlyphBodySlantEstimate>();
 
+const SLANT_CHORD_ARC_U = 4.0;
+const TANGENT_ARC_DIST_U = 8.0;
+
+interface SimplePt {
+  x: number;
+  y: number;
+}
+
 /**
- * Estimates the principal body stem slant of a trajectory glyph (in degrees).
- * Returns reliable=false for round, horizontal, or short-stem letters so slant
- * comparison never fires on ambiguous shapes.
+ * Measurement-only arc-length resampling of a SINGLE stroke in refXHeight=40 coordinates.
+ * Never mutates glyph.penPaths, never merges separate strokes, and skips duplicate points.
+ */
+function resampleSingleStrokeForMeasurement(
+  pts: readonly SimplePt[],
+  stepArcU: number
+): SimplePt[] {
+  if (pts.length < 2) return [];
+
+  // Deduplicate consecutive coincident points while preserving stroke order
+  const clean: SimplePt[] = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const prev = clean[clean.length - 1];
+    const cur = pts[i];
+    if (Math.hypot(cur.x - prev.x, cur.y - prev.y) >= 1e-6) {
+      clean.push(cur);
+    }
+  }
+  if (clean.length < 2) return [];
+
+  const cumLen = new Float64Array(clean.length);
+  for (let i = 1; i < clean.length; i++) {
+    cumLen[i] =
+      cumLen[i - 1] + Math.hypot(clean[i].x - clean[i - 1].x, clean[i].y - clean[i - 1].y);
+  }
+  const totalLen = cumLen[clean.length - 1];
+  if (totalLen < 2.0) return [];
+
+  const out: SimplePt[] = [clean[0]];
+  if (totalLen <= stepArcU) {
+    out.push(clean[clean.length - 1]);
+    return out;
+  }
+
+  let segIdx = 0;
+  for (let s = stepArcU; s < totalLen - 0.5; s += stepArcU) {
+    while (segIdx + 1 < clean.length - 1 && cumLen[segIdx + 1] < s) {
+      segIdx++;
+    }
+    const segStart = cumLen[segIdx];
+    const segEnd = cumLen[segIdx + 1];
+    const span = segEnd - segStart;
+    const t = span > 1e-9 ? Math.max(0, Math.min(1, (s - segStart) / span)) : 0;
+    const a = clean[segIdx];
+    const b = clean[segIdx + 1];
+    out.push({
+      x: a.x + (b.x - a.x) * t,
+      y: a.y + (b.y - a.y) * t,
+    });
+  }
+  out.push(clean[clean.length - 1]);
+  return out;
+}
+
+/**
+ * Estimates the principal body stem slant of a trajectory glyph (in degrees) using
+ * per-stroke physical arc-length resampling (refXHeight=40).
+ * Invariant to point sampling density, speed changes, stroke reversal, and repeated points.
+ * Rejects false confidence on circles, ovals, tiny strokes, single points, X-intersections,
+ * and opposing-slant strokes.
  */
 export function estimateGlyphBodySlant(glyph: GlyphSample): GlyphBodySlantEstimate {
   const cached = glyphSlantCache.get(glyph);
   if (cached) return cached;
 
   if (!glyph.penPaths || glyph.penPaths.length === 0 || glyph.refXHeightPx <= 0) {
-    const res = { slantDeg: 0, reliable: false };
+    const res: GlyphBodySlantEstimate = {
+      slantDeg: 0,
+      reliable: false,
+      angularSpreadDeg: 0,
+      stemWeightU: 0,
+    };
     glyphSlantCache.set(glyph, res);
     return res;
   }
 
   const baseU = glyph.height * glyph.baselineRatio;
   const scaleTo40 = 40 / glyph.refXHeightPx;
-  let sumSin = 0;
-  let sumCos = 0;
-  let sumWeight = 0;
 
-  for (const stroke of glyph.penPaths) {
-    for (let i = 1; i < stroke.length; i++) {
-      const p0 = stroke[i - 1];
-      const p1 = stroke[i];
-      const x0 = (p0[0] / 4) * scaleTo40;
-      const y0 = (p0[1] / 4 - baseU) * scaleTo40;
-      const x1 = (p1[0] / 4) * scaleTo40;
-      const y1 = (p1[1] / 4 - baseU) * scaleTo40;
-      const midY = (y0 + y1) * 0.5;
-      // Only consider main body vertical stems strictly above baseline (x-height band [-42, 0])
-      // so deep descender loops never skew body slant estimation.
+  interface StemChordSample {
+    theta: number;
+    weight: number;
+    curved: boolean;
+    dir: 'down' | 'up';
+    runId: number;
+  }
+  const samples: StemChordSample[] = [];
+  let nextRunId = 1;
+  let hasIntraStrokeAlternation = false;
+
+  for (const rawStroke of glyph.penPaths) {
+    if (!rawStroke || rawStroke.length < 2) continue;
+    const normPts: SimplePt[] = new Array(rawStroke.length);
+    for (let i = 0; i < rawStroke.length; i++) {
+      normPts[i] = {
+        x: (rawStroke[i][0] / 4) * scaleTo40,
+        y: (rawStroke[i][1] / 4 - baseU) * scaleTo40,
+      };
+    }
+
+    const resampled = resampleSingleStrokeForMeasurement(normPts, SLANT_CHORD_ARC_U);
+    if (resampled.length < 2) continue;
+
+    // Precompute chord vectors, draw direction, and oriented angles along this single stroke
+    const chordCount = resampled.length - 1;
+    const chordAngles = new Float64Array(chordCount);
+    const chordEligible = new Uint8Array(chordCount);
+    const chordWeights = new Float64Array(chordCount);
+    const chordDirs: Array<'down' | 'up'> = new Array(chordCount);
+
+    let sawDownInStroke = false;
+    let sawUpInStroke = false;
+
+    for (let i = 0; i < chordCount; i++) {
+      const a = resampled[i];
+      const b = resampled[i + 1];
+      const midY = (a.y + b.y) * 0.5;
+      // Restrict to main x-height body band [-42, 0] so descender loops never pollute body slant
       if (midY < -42 || midY > 0) continue;
 
-      let dx = x1 - x0;
-      let dy = y1 - y0;
+      let dx = b.x - a.x;
+      let dy = b.y - a.y;
+      const segLen = Math.hypot(dx, dy);
       const absDx = Math.abs(dx);
       const absDy = Math.abs(dy);
-      const segLen = Math.hypot(dx, dy);
-      if (segLen < 1.1 || absDy < absDx * 1.05) continue;
+      if (segLen < 1.8 || absDy < absDx * 1.05) continue;
 
-      // Orient upward (dy < 0) so right-leaning cursive has dx > 0 -> positive slantDeg
+      const dir: 'down' | 'up' = dy > 0 ? 'down' : 'up';
+      if (dir === 'down') sawDownInStroke = true;
+      else sawUpInStroke = true;
+
+      // Orient upward (dy < 0) so forward/right-leaning slant gives positive angle, independent of draw direction
       if (dy > 0) {
         dx = -dx;
         dy = -dy;
@@ -1022,18 +1128,145 @@ export function estimateGlyphBodySlant(glyph: GlyphSample): GlyphBodySlantEstima
       const theta = Math.atan2(dx, -dy);
       if (Math.abs(theta) > (55 * Math.PI) / 180) continue;
 
-      sumSin += absDy * Math.sin(theta);
-      sumCos += absDy * Math.cos(theta);
-      sumWeight += absDy;
+      chordEligible[i] = 1;
+      chordAngles[i] = theta;
+      chordWeights[i] = absDy;
+      chordDirs[i] = dir;
+    }
+
+    if (sawDownInStroke && sawUpInStroke) {
+      hasIntraStrokeAlternation = true;
+    }
+
+    // Measure local curvature on consecutive same-direction chords of this stroke:
+    // continuous curves (circles/ovals) turn steadily (> 10.5 deg per 4u chord), whereas stems stay straight.
+    let activeDir: 'down' | 'up' | null = null;
+    let activeRunId = 0;
+    for (let i = 0; i < chordCount; i++) {
+      if (!chordEligible[i]) {
+        activeDir = null;
+        continue;
+      }
+      const dir = chordDirs[i];
+      if (dir !== activeDir) {
+        activeDir = dir;
+        activeRunId = nextRunId++;
+      }
+
+      let maxNeighborTurnDeg = 0;
+      let neighborCount = 0;
+      let sumNeighborTurnDeg = 0;
+      if (i > 0 && chordEligible[i - 1] && chordDirs[i - 1] === dir) {
+        const d = (Math.abs(chordAngles[i] - chordAngles[i - 1]) * 180) / Math.PI;
+        sumNeighborTurnDeg += d;
+        maxNeighborTurnDeg = Math.max(maxNeighborTurnDeg, d);
+        neighborCount++;
+      }
+      if (i + 1 < chordCount && chordEligible[i + 1] && chordDirs[i + 1] === dir) {
+        const d = (Math.abs(chordAngles[i + 1] - chordAngles[i]) * 180) / Math.PI;
+        sumNeighborTurnDeg += d;
+        maxNeighborTurnDeg = Math.max(maxNeighborTurnDeg, d);
+        neighborCount++;
+      }
+      const avgTurnDeg = neighborCount > 0 ? sumNeighborTurnDeg / neighborCount : 0;
+      // Reject chords that sit on a strongly curving arc (circle/oval)
+      const curved = neighborCount >= 1 && (avgTurnDeg > 10.5 || maxNeighborTurnDeg > 16.5);
+      samples.push({
+        theta: chordAngles[i],
+        weight: chordWeights[i],
+        curved,
+        dir,
+        runId: activeRunId,
+      });
     }
   }
 
-  const resultant = sumWeight > 1e-6 ? Math.hypot(sumSin, sumCos) / sumWeight : 0;
-  const reliable = sumWeight >= 22 && resultant >= 0.72;
-  const slantDeg = reliable ? (Math.atan2(sumSin, sumCos) * 180) / Math.PI : 0;
+  const summarizeSamples = (subset: readonly StemChordSample[]) => {
+    let weight = 0;
+    let sumSin = 0;
+    let sumCos = 0;
+    const runWeights = new Map<number, number>();
+
+    for (const s of subset) {
+      if (s.curved) continue;
+      weight += s.weight;
+      sumSin += s.weight * Math.sin(s.theta);
+      sumCos += s.weight * Math.cos(s.theta);
+      runWeights.set(s.runId, (runWeights.get(s.runId) ?? 0) + s.weight);
+    }
+
+    let substantialRuns = 0;
+    for (const w of runWeights.values()) {
+      if (w >= 10) substantialRuns++;
+    }
+
+    const resultant = weight > 1e-6 ? Math.hypot(sumSin, sumCos) / weight : 0;
+    const meanTheta = weight > 1e-6 ? Math.atan2(sumSin, sumCos) : 0;
+
+    let weightedSqErrRad = 0;
+    if (weight > 1e-6) {
+      for (const s of subset) {
+        if (s.curved) continue;
+        const diff = s.theta - meanTheta;
+        weightedSqErrRad += s.weight * diff * diff;
+      }
+    }
+    const angularSpreadDeg =
+      weight > 1e-6 ? (Math.sqrt(weightedSqErrRad / weight) * 180) / Math.PI : 90;
+
+    return { weight, resultant, meanTheta, angularSpreadDeg, substantialRuns };
+  };
+
+  let totalVerticalWeight = 0;
+  for (const s of samples) {
+    totalVerticalWeight += s.weight;
+  }
+
+  const allStats = summarizeSamples(samples);
+  const straightFraction =
+    totalVerticalWeight > 1e-6 ? allStats.weight / totalVerticalWeight : 0;
+
+  const downStats = summarizeSamples(samples.filter((s) => s.dir === 'down'));
+  const upStats = summarizeSamples(samples.filter((s) => s.dir === 'up'));
+
+  // In continuous cursive letters (e.g. «и», «н», «п», «ш», «м»), parallel downstroke stems
+  // define the true slant while intra-stroke diagonal upstroke hairlines link bottom-to-top.
+  // Require >= 2 substantial coherent DOWNSTROKE runs carrying >= 50% of straight vertical span
+  // so entry/exit upstroke hairlines, X-intersections, and opposing-slant strokes are NEVER falsely promoted.
+  const downValid =
+    straightFraction >= 0.55 &&
+    downStats.substantialRuns >= 2 &&
+    downStats.weight >= 28 &&
+    downStats.weight >= allStats.weight * 0.5 &&
+    downStats.resultant >= 0.985 &&
+    downStats.angularSpreadDeg <= 8.0 &&
+    (hasIntraStrokeAlternation || upStats.weight < 16);
+
+  let chosen = allStats;
+  let reliable = false;
+
+  if (downValid) {
+    chosen = downStats;
+    reliable = true;
+  } else {
+    // Strict reliability gate for single-stem / general glyphs (completely invariant to draw direction):
+    // - >= 22u of straight vertical body stem span (rejects single points, tiny strokes, pure circles)
+    // - straightFraction >= 0.55 (rejects mostly-curved ovals with a tiny straight tangent)
+    // - resultant >= 0.96 AND angularSpreadDeg <= 12.5 deg (rejects X-intersections, opposite slants, circles)
+    reliable =
+      allStats.weight >= 22 &&
+      straightFraction >= 0.55 &&
+      allStats.resultant >= 0.96 &&
+      allStats.angularSpreadDeg <= 12.5;
+  }
+
+  const slantDeg = reliable ? (chosen.meanTheta * 180) / Math.PI : 0;
+
   const out: GlyphBodySlantEstimate = {
     slantDeg: Number(slantDeg.toFixed(2)),
     reliable,
+    angularSpreadDeg: Number(chosen.angularSpreadDeg.toFixed(2)),
+    stemWeightU: Number(chosen.weight.toFixed(2)),
   };
   glyphSlantCache.set(glyph, out);
   return out;
@@ -1057,28 +1290,86 @@ function wrapAngleDiffRad(a: number, b: number): number {
   return d;
 }
 
-function localStrokeTangentRad(
-  main: readonly TrajectoryPoint[],
+/**
+ * Walks along `main` from `startIdx` in direction `dir` (-1 or +1) by physical arc distance `targetArcU`,
+ * interpolating the exact point on the segment where `targetArcU` is reached.
+ * Completely independent of sampling point density and ignores repeated zero-length points.
+ */
+function walkStrokeByArcDistance(
+  main: readonly { x: number; y: number }[],
+  startIdx: number,
+  dir: -1 | 1,
+  targetArcU: number
+): { pt: SimplePt; walkedU: number } | null {
+  let acc = 0;
+  let prev = main[startIdx];
+  let idx = startIdx + dir;
+  let lastValid = prev;
+
+  while (idx >= 0 && idx < main.length) {
+    const cur = main[idx];
+    const seg = Math.hypot(cur.x - prev.x, cur.y - prev.y);
+    if (seg >= 1e-6) {
+      if (acc + seg >= targetArcU) {
+        const remain = targetArcU - acc;
+        const t = remain / seg;
+        return {
+          pt: {
+            x: prev.x + (cur.x - prev.x) * t,
+            y: prev.y + (cur.y - prev.y) * t,
+          },
+          walkedU: targetArcU,
+        };
+      }
+      acc += seg;
+      lastValid = cur;
+    }
+    prev = cur;
+    idx += dir;
+  }
+
+  if (acc >= 1.5) {
+    return { pt: lastValid, walkedU: acc };
+  }
+  return null;
+}
+
+/**
+ * Measures local stroke tangent at `idx` using physical arc-length distance (`arcDistU`, default 8.0u in refXHeight=40)
+ * instead of a fixed point-index offset. Invariant to stroke point density and repeated points.
+ */
+export function measureLocalStrokeTangentRad(
+  main: readonly { x: number; y: number }[],
   idx: number,
-  towardsEnd: boolean
+  towardsEnd: boolean,
+  arcDistU = TANGENT_ARC_DIST_U
 ): number | null {
   if (main.length < 2) return null;
   const clamped = Math.max(0, Math.min(main.length - 1, idx));
   const p = main[clamped];
-  const step = towardsEnd ? -1 : 1;
-  let q = main[Math.max(0, Math.min(main.length - 1, clamped + step * 8))];
-  if (Math.hypot(q.x - p.x, q.y - p.y) < 1.8) {
-    q = main[Math.max(0, Math.min(main.length - 1, clamped - step * 8))];
+  const primaryDir: -1 | 1 = towardsEnd ? -1 : 1;
+  const fallbackDir: -1 | 1 = towardsEnd ? 1 : -1;
+
+  const primary = walkStrokeByArcDistance(main, clamped, primaryDir, arcDistU);
+  let dx = 0;
+  let dy = 0;
+  if (primary && primary.walkedU >= 2.0) {
+    dx = towardsEnd ? p.x - primary.pt.x : primary.pt.x - p.x;
+    dy = towardsEnd ? p.y - primary.pt.y : primary.pt.y - p.y;
+  } else {
+    const fallback = walkStrokeByArcDistance(main, clamped, fallbackDir, arcDistU);
+    if (!fallback || fallback.walkedU < 1.5) return null;
+    // Walking in the opposite direction reverses the vector sign relative to stroke traversal
+    dx = towardsEnd ? fallback.pt.x - p.x : p.x - fallback.pt.x;
+    dy = towardsEnd ? fallback.pt.y - p.y : p.y - fallback.pt.y;
   }
-  const dx = towardsEnd ? p.x - q.x : q.x - p.x;
-  const dy = towardsEnd ? p.y - q.y : q.y - p.y;
   if (Math.hypot(dx, dy) < 0.8) return null;
   return Math.atan2(dy, dx);
 }
 
 /**
  * Evaluates a single adjacent boundary from penMotion.plan() in whole-word context:
- * - active link cost, connector length, height drop, and entry/exit direction continuity;
+ * - active link cost, connector length, height drop, and arc-length entry/exit direction continuity;
  * - natural pen lift scored neutrally so we NEVER swap just to force more connections.
  */
 function measureLinkSeamQuality(
@@ -1135,9 +1426,13 @@ function measureLinkSeamQuality(
     lastPt.x - pts[pts.length - 2].x
   );
   const exitTan =
-    typeof link.first === 'number' ? localStrokeTangentRad(left.main, link.first, true) : null;
+    typeof link.first === 'number'
+      ? measureLocalStrokeTangentRad(left.main, link.first, true)
+      : null;
   const entryTan =
-    typeof link.last === 'number' ? localStrokeTangentRad(right.main, link.last, false) : null;
+    typeof link.last === 'number'
+      ? measureLocalStrokeTangentRad(right.main, link.last, false)
+      : null;
 
   // Use undirected tangent min-angle for robustness on bidirectional strokes
   const exitDiff =
@@ -1182,7 +1477,10 @@ function measureLinkSeamQuality(
 
 interface ContextualWordEvaluation {
   totalScore: number;
+  seamTotal: number;
+  collisionPenalty: number;
   pairMetrics: LinkSeamMetrics[];
+  slants: GlyphBodySlantEstimate[];
   slantPenalties: number[];
   totalSlantPenalty: number;
 }
@@ -1198,7 +1496,12 @@ function evaluateContextualWordQuality(
   let seamTotal = 0;
 
   for (let i = 1; i < n; i++) {
-    const m = measureLinkSeamQuality(placed[i - 1], placed[i], evalRes.route.links[i - 1], cursiveJoin);
+    const m = measureLinkSeamQuality(
+      placed[i - 1],
+      placed[i],
+      evalRes.route.links[i - 1],
+      cursiveJoin
+    );
     pairMetrics.push(m);
     seamTotal += m.score;
   }
@@ -1247,14 +1550,364 @@ function evaluateContextualWordQuality(
 
   return {
     totalScore: seamTotal + totalSlantPenalty + collisionPenalty,
+    seamTotal,
+    collisionPenalty,
     pairMetrics,
+    slants,
     slantPenalties,
     totalSlantPenalty,
   };
 }
 
+/**
+ * Comparable contextual score when comparing candidate `candCtxEval` (replacing `tokenIdx`)
+ * against baseline `baseCtxEval`: NEVER rewards an alternative for lacking a measurable slant
+ * angle when the original glyph had a reliable slant measurement.
+ */
+function comparableCandidateScore(
+  baseCtxEval: ContextualWordEvaluation,
+  candCtxEval: ContextualWordEvaluation,
+  tokenIdx: number
+): { comparableCandTotal: number; comparableSlantGain: number } {
+  const baseRel = baseCtxEval.slants[tokenIdx]?.reliable ?? false;
+  const candRel = candCtxEval.slants[tokenIdx]?.reliable ?? false;
+
+  // If candidate lost slant measurability while baseline had a measurable slant,
+  // carry forward at least the baseline slant penalty so missing data never looks like improvement.
+  if (baseRel && !candRel) {
+    const preservedSlantPenalty = Math.max(
+      candCtxEval.totalSlantPenalty,
+      baseCtxEval.totalSlantPenalty
+    );
+    return {
+      comparableCandTotal:
+        candCtxEval.seamTotal + preservedSlantPenalty + candCtxEval.collisionPenalty,
+      comparableSlantGain: 0,
+    };
+  }
+
+  return {
+    comparableCandTotal: candCtxEval.totalScore,
+    comparableSlantGain: baseCtxEval.totalSlantPenalty - candCtxEval.totalSlantPenalty,
+  };
+}
+
+interface GeomEdgeAnchor {
+  /** Local x relative to glyph origin (0..advanceU) in refXHeight=40 units */
+  x: number;
+  /** Local y relative to baseline (negative = above baseline) in refXHeight=40 units */
+  y: number;
+  /** Local stroke tangent angle (rad) measured by arc length */
+  tanRad: number | null;
+  /** Edge support penalty mirroring penMotion anchor scoring */
+  edgeScore: number;
+}
+
+interface GlyphGeometricProfile {
+  advanceU: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  descenderDepthU: number;
+  ascenderHeightU: number;
+  descenderClass: 'none' | 'open-tail' | 'closed-loop';
+  leftAnchors: GeomEdgeAnchor[];
+  rightAnchors: GeomEdgeAnchor[];
+  slant: GlyphBodySlantEstimate;
+  /** Purely geometric tie-breaker key (never uses glyph.id or array order) */
+  geomTieKey: number;
+}
+
+const glyphGeomProfileCache = new WeakMap<GlyphSample, GlyphGeometricProfile>();
+
+function extractEdgeAnchorsForSide(
+  mainPts: readonly SimplePt[],
+  side: 0 | 1
+): GeomEdgeAnchor[] {
+  const sign = side === 1 ? 1 : -1;
+  let edge = -Infinity;
+  for (const p of mainPts) {
+    if (p.y >= -40 && p.y < 4) {
+      edge = Math.max(edge, p.x * sign);
+    }
+  }
+  if (!Number.isFinite(edge)) return [];
+
+  const slots = new Map<number, { idx: number; score: number }>();
+  for (let i = 0; i < mainPts.length; i++) {
+    const p = mainPts[i];
+    const offset = edge - sign * p.x;
+    if (p.y < -42 || p.y > 5 || offset > 9) continue;
+    const key = Math.floor((5 - p.y) / 12);
+    const score =
+      offset +
+      Math.min(6, Math.min(i, mainPts.length - 1 - i) * 0.19) +
+      Math.abs(p.y + (side === 1 ? 6 : 14)) * 0.057;
+    const cur = slots.get(key);
+    if (!cur || cur.score > score) {
+      slots.set(key, { idx: i, score });
+    }
+  }
+
+  const anchors: GeomEdgeAnchor[] = [];
+  for (const { idx, score } of slots.values()) {
+    const pt = mainPts[idx];
+    anchors.push({
+      x: pt.x,
+      y: pt.y,
+      tanRad: measureLocalStrokeTangentRad(mainPts, idx, side === 1),
+      edgeScore: score,
+    });
+  }
+  anchors.sort((a, b) => a.edgeScore - b.edgeScore);
+  return anchors;
+}
+
+function getGlyphGeometricProfile(glyph: GlyphSample): GlyphGeometricProfile {
+  const cached = glyphGeomProfileCache.get(glyph);
+  if (cached) return cached;
+
+  const baseU = glyph.height * glyph.baselineRatio;
+  const scaleTo40 = glyph.refXHeightPx > 0 ? 40 / glyph.refXHeightPx : 1;
+  const lb = glyph.leftBearing ?? 0;
+  const rb = glyph.rightBearing ?? 0;
+  const advanceU = glyph.width * scaleTo40 + (lb + rb) * 40;
+
+  let mainPts: SimplePt[] = [];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let totalArcLen = 0;
+
+  const strokes = glyph.penPaths ?? [];
+  for (const raw of strokes) {
+    if (!raw || raw.length === 0) continue;
+    const pts: SimplePt[] = new Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      const x = (raw[i][0] / 4) * scaleTo40 + lb * 40;
+      const y = (raw[i][1] / 4 - baseU) * scaleTo40;
+      pts[i] = { x, y };
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (i > 0) {
+        totalArcLen += Math.hypot(x - pts[i - 1].x, y - pts[i - 1].y);
+      }
+    }
+    if (pts.length > mainPts.length) {
+      mainPts = pts;
+    }
+  }
+
+  if (!Number.isFinite(minX)) {
+    minX = 0;
+    maxX = advanceU;
+    minY = -40;
+    maxY = 0;
+  }
+
+  const descenderDepthU = Math.max(0, maxY);
+  const ascenderHeightU = Math.max(0, -minY - 40);
+
+  // Classify descender shape geometrically (none vs open-tail vs closed-loop)
+  let descenderClass: 'none' | 'open-tail' | 'closed-loop' = 'none';
+  if (descenderDepthU >= 12 && mainPts.length >= 4) {
+    let deepestIdx = -1;
+    let deepestY = -Infinity;
+    for (let i = 0; i < mainPts.length; i++) {
+      if (mainPts[i].y > deepestY) {
+        deepestY = mainPts[i].y;
+        deepestIdx = i;
+      }
+    }
+    // Check if stroke rises back significantly above (deepestY - 12) after reaching deepest point
+    let risesBack = false;
+    if (deepestIdx >= 0) {
+      for (let i = deepestIdx + 1; i < mainPts.length; i++) {
+        if (mainPts[i].y <= Math.min(4, deepestY - 12)) {
+          risesBack = true;
+          break;
+        }
+      }
+    }
+    descenderClass = risesBack ? 'closed-loop' : 'open-tail';
+  }
+
+  const leftAnchors = extractEdgeAnchorsForSide(mainPts, 0);
+  const rightAnchors = extractEdgeAnchorsForSide(mainPts, 1);
+  const slant = estimateGlyphBodySlant(glyph);
+
+  // Purely geometric tie key (invariant to glyph.id and array order)
+  const laY = leftAnchors[0]?.y ?? 0;
+  const raY = rightAnchors[0]?.y ?? 0;
+  const geomTieKey =
+    Math.round(advanceU * 100) * 1e-3 +
+    Math.round(laY * 100) * 1e-6 +
+    Math.round(raY * 100) * 1e-9 +
+    Math.round(maxY * 100) * 1e-11 +
+    Math.round(totalArcLen * 10) * 1e-13;
+
+  const profile: GlyphGeometricProfile = {
+    advanceU,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    descenderDepthU,
+    ascenderHeightU,
+    descenderClass,
+    leftAnchors,
+    rightAnchors,
+    slant,
+    geomTieKey,
+  };
+  glyphGeomProfileCache.set(glyph, profile);
+  return profile;
+}
+
+/**
+ * Cheap O(1) geometric compatibility pre-score for a candidate alternative `alt` at `tokenIdx`
+ * BEFORE calling expensive placeTrajectoryWord + penMotion.plan().
+ * Strictly independent of glyph.id and bank array ordering.
+ */
+function scoreCandidateByCheapGeometry(params: {
+  alt: GlyphSample;
+  currentGlyph: GlyphSample;
+  leftGlyph: GlyphSample | null;
+  rightGlyph: GlyphSample | null;
+  leftEligible: boolean;
+  rightEligible: boolean;
+  gapBeforeU: number;
+  gapAfterU: number;
+  remainingWidthBudgetU: number;
+  lineStepMm: number;
+  effectiveXHeightMm: number;
+  cursiveJoin: number;
+}): { score: number; geomTieKey: number } {
+  const {
+    alt,
+    currentGlyph,
+    leftGlyph,
+    rightGlyph,
+    leftEligible,
+    rightEligible,
+    gapBeforeU,
+    gapAfterU,
+    remainingWidthBudgetU,
+    lineStepMm,
+    effectiveXHeightMm,
+    cursiveJoin,
+  } = params;
+
+  const altProf = getGlyphGeometricProfile(alt);
+  const curProf = getGlyphGeometricProfile(currentGlyph);
+  const strength = Math.max(0.25, cursiveJoin);
+  const naturalLift = 12.2 * strength;
+
+  const bestPairEst = (
+    lAnchors: readonly GeomEdgeAnchor[],
+    lAdvanceU: number,
+    rAnchors: readonly GeomEdgeAnchor[],
+    gapU: number
+  ): number => {
+    if (lAnchors.length === 0 || rAnchors.length === 0) return naturalLift;
+    let best = naturalLift;
+    for (const a of lAnchors) {
+      for (const b of rAnchors) {
+        const dx = lAdvanceU + gapU + b.x - a.x;
+        const dy = b.y - a.y;
+        if (dx < 0.3 || dx > 37 || Math.abs(dy) > 39) continue;
+        const chordAngle = Math.atan2(dy, dx);
+        const exitDiff =
+          a.tanRad !== null
+            ? Math.min(
+                wrapAngleDiffRad(a.tanRad, chordAngle),
+                wrapAngleDiffRad(a.tanRad + Math.PI, chordAngle)
+              )
+            : 0.3;
+        const entryDiff =
+          b.tanRad !== null
+            ? Math.min(
+                wrapAngleDiffRad(b.tanRad, chordAngle),
+                wrapAngleDiffRad(b.tanRad + Math.PI, chordAngle)
+              )
+            : 0.3;
+        const est =
+          (a.edgeScore + b.edgeScore) * 0.7 +
+          Math.abs(dy) * 0.24 +
+          dx * 0.26 +
+          (exitDiff + entryDiff) * 1.15;
+        if (est < best) best = est;
+      }
+    }
+    return best;
+  };
+
+  let total = 0;
+
+  if (leftEligible && leftGlyph) {
+    const leftProf = getGlyphGeometricProfile(leftGlyph);
+    total += bestPairEst(leftProf.rightAnchors, leftProf.advanceU, altProf.leftAnchors, gapBeforeU);
+  }
+  if (rightEligible && rightGlyph) {
+    const rightProf = getGlyphGeometricProfile(rightGlyph);
+    total += bestPairEst(altProf.rightAnchors, altProf.advanceU, rightProf.leftAnchors, gapAfterU);
+  }
+
+  // Comparable slant check (never reward missing slant reliability!)
+  let refSlantSum = 0;
+  let refSlantCount = 0;
+  if (leftEligible && leftGlyph) {
+    const ls = getGlyphGeometricProfile(leftGlyph).slant;
+    if (ls.reliable) {
+      refSlantSum += ls.slantDeg;
+      refSlantCount++;
+    }
+  }
+  if (rightEligible && rightGlyph) {
+    const rs = getGlyphGeometricProfile(rightGlyph).slant;
+    if (rs.reliable) {
+      refSlantSum += rs.slantDeg;
+      refSlantCount++;
+    }
+  }
+  if (refSlantCount > 0) {
+    const refSlant = refSlantSum / refSlantCount;
+    if (altProf.slant.reliable) {
+      const diff = Math.abs(altProf.slant.slantDeg - refSlant);
+      if (diff > 10) total += Math.min(14, (diff - 10) * 0.42);
+    } else if (curProf.slant.reliable) {
+      // Do not reward losing measurability in cheap pre-ranking either
+      const curDiff = Math.abs(curProf.slant.slantDeg - refSlant);
+      if (curDiff > 10) total += Math.min(14, (curDiff - 10) * 0.42);
+    }
+  }
+
+  // Width / free-room budget penalty
+  const widthDeltaU = altProf.advanceU - curProf.advanceU;
+  if (Number.isFinite(remainingWidthBudgetU) && widthDeltaU > remainingWidthBudgetU + 0.2) {
+    total += 40 + (widthDeltaU - remainingWidthBudgetU);
+  }
+
+  // Tight line-step descender pressure (e.g. 5 mm grid vs 10 mm)
+  const descenderMm = (altProf.descenderDepthU / 40) * effectiveXHeightMm;
+  const safeDescenderMm = Math.max(1.2, lineStepMm - effectiveXHeightMm * 0.85);
+  if (descenderMm > safeDescenderMm) {
+    total += (descenderMm - safeDescenderMm) * 2.2;
+  }
+
+  // Mild preference for compatible descender class (do not arbitrarily jump from open tail to heavy closed loop)
+  if (curProf.descenderClass === 'open-tail' && altProf.descenderClass === 'closed-loop') {
+    total += 0.35;
+  }
+
+  return { score: total, geomTieKey: altProf.geomTieKey };
+}
+
 const MAX_CONTEXT_POSITIONS = 10;
-const MAX_CONTEXT_ALTS_PER_LETTER = 3;
 const MAX_CONTEXT_EVALS_PER_WORD = 12;
 const MAX_CONTEXT_PASSES = 1;
 const CONTEXT_MIN_GAIN = 1.25;
@@ -2021,11 +2674,13 @@ export function optimizeWordTrajectorySpacing(
     bestGlyphWidthDelta = roundBest.widthDelta;
   }
 
-  // 3C. Contextual whole-word form selection in B/C trajectory mode (Task #08 §2):
-  // Even with ZERO collisions, evaluate unlocked lowercase letters with compatible alternatives
-  // using full-word penMotion.plan() context (entry + exit, height drop, direction continuity,
-  // connector length, natural lift neutrality, and reliable anomalous slant mismatch).
+  // 3C. Contextual whole-word form selection in B/C trajectory mode (Task #08 §2 + Task #09 §2):
+  // Uses cheap geometric pre-scoring of ALL compatible alternatives (zero dependence on glyph.id
+  // or array order) and severity-prioritized budget allocation so problematic seams anywhere in
+  // a word (including the end of long words) and up to all 6 alternatives in a 7-form short word
+  // are evaluated deterministically within the bounded plan() call budget.
   const contextualSwaps: ContextualGlyphSwapRecord[] = [];
+  let contextPlanEvals = 0;
   if (!disableContextualSwaps && n >= 2 && bank.style.cursiveJoin > 0.05) {
     const bankIndex = getBankCharIndex(bank);
     let bestPlacedGeom = placeTrajectoryWord({
@@ -2040,7 +2695,6 @@ export function optimizeWordTrajectorySpacing(
       belowU: bestAppliedBelowU,
     });
 
-    // Collect eligible lowercase unlocked positions that have >= 2 bank variants and a same-alphabet neighbor
     const allEligiblePositions: number[] = [];
     for (let i = 0; i < n; i++) {
       const tok = tokens[i];
@@ -2059,17 +2713,6 @@ export function optimizeWordTrajectorySpacing(
     }
 
     if (allEligiblePositions.length > 0) {
-      // Bound position count deterministically on very long words
-      let positionsToCheck = allEligiblePositions;
-      if (positionsToCheck.length > MAX_CONTEXT_POSITIONS) {
-        const sampled: number[] = [];
-        for (let k = 0; k < MAX_CONTEXT_POSITIONS; k++) {
-          const idx = Math.floor((k * positionsToCheck.length) / MAX_CONTEXT_POSITIONS);
-          sampled.push(positionsToCheck[idx]);
-        }
-        positionsToCheck = sampled;
-      }
-
       let bestCtxEval = evaluateContextualWordQuality(
         bestPlacedGeom.placed,
         bestGlyphs,
@@ -2077,26 +2720,53 @@ export function optimizeWordTrajectorySpacing(
         bank.style.cursiveJoin
       );
       const bestShiftSum = bestShifts.reduce((a, b) => a + b, 0);
-      let contextEvals = 0;
+      const smoothEnoughThreshold = 7.2 * Math.max(0.25, bank.style.cursiveJoin);
+
+      // Prioritize positions by problem severity (awkward/weak seams & anomalous slant FIRST),
+      // so a problematic seam near the end of a long word never starves behind early letters.
+      const prioritizedPositions = allEligiblePositions
+        .map((pos) => {
+          const leftMetric = pos > 0 ? bestCtxEval.pairMetrics[pos - 1] : null;
+          const rightMetric =
+            pos < bestCtxEval.pairMetrics.length ? bestCtxEval.pairMetrics[pos] : null;
+          const leftNeed =
+            leftMetric?.eligible && (!leftMetric.isActive || leftMetric.score > smoothEnoughThreshold)
+              ? Math.max(1.5, leftMetric.score - smoothEnoughThreshold) +
+                (leftMetric.isAwkwardActive ? 6.0 : 0)
+              : 0;
+          const rightNeed =
+            rightMetric?.eligible &&
+            (!rightMetric.isActive || rightMetric.score > smoothEnoughThreshold)
+              ? Math.max(1.5, rightMetric.score - smoothEnoughThreshold) +
+                (rightMetric.isAwkwardActive ? 6.0 : 0)
+              : 0;
+          const slantNeed = bestCtxEval.slantPenalties[pos];
+          return { pos, severity: leftNeed + rightNeed + slantNeed };
+        })
+        .filter((item) => item.severity > 0)
+        .sort((a, b) => b.severity - a.severity || a.pos - b.pos)
+        .slice(0, MAX_CONTEXT_POSITIONS);
+
+      const baseGapU = letterSpacing * 40;
 
       for (
         let pass = 0;
-        pass < MAX_CONTEXT_PASSES && contextEvals < MAX_CONTEXT_EVALS_PER_WORD;
+        pass < MAX_CONTEXT_PASSES && contextPlanEvals < MAX_CONTEXT_EVALS_PER_WORD;
         pass++
       ) {
         let passChanged = false;
 
-        for (const tokenIdx of positionsToCheck) {
-          if (contextEvals >= MAX_CONTEXT_EVALS_PER_WORD) break;
+        for (let pOrder = 0; pOrder < prioritizedPositions.length; pOrder++) {
+          if (contextPlanEvals >= MAX_CONTEXT_EVALS_PER_WORD) break;
+          const tokenIdx = prioritizedPositions[pOrder].pos;
 
-          // Skip letters whose adjacent eligible seams are already very smooth (low total seam score)
-          // AND whose slant matches neighbors — preserves natural diversity and keeps long docs fast.
-          const smoothEnoughThreshold = 7.2 * Math.max(0.25, bank.style.cursiveJoin);
+          // Re-check whether this position still needs work after any earlier swap in the same word
           const leftMetric = tokenIdx > 0 ? bestCtxEval.pairMetrics[tokenIdx - 1] : null;
           const rightMetric =
             tokenIdx < bestCtxEval.pairMetrics.length ? bestCtxEval.pairMetrics[tokenIdx] : null;
           const leftNeedsWork = Boolean(
-            leftMetric?.eligible && (!leftMetric.isActive || leftMetric.score > smoothEnoughThreshold)
+            leftMetric?.eligible &&
+              (!leftMetric.isActive || leftMetric.score > smoothEnoughThreshold)
           );
           const rightNeedsWork = Boolean(
             rightMetric?.eligible &&
@@ -2105,14 +2775,57 @@ export function optimizeWordTrajectorySpacing(
           const slantNeedsWork = bestCtxEval.slantPenalties[tokenIdx] > 0;
           if (!leftNeedsWork && !rightNeedsWork && !slantNeedsWork) continue;
 
-          const alternatives = getCompatibleTrajectoryAlternatives(
+          // Fetch ALL compatible alternatives BEFORE ranking (zero alphabetical/id truncation!)
+          const allAlternatives = getCompatibleTrajectoryAlternatives(
             bank,
             tokens[tokenIdx],
             bestGlyphs[tokenIdx],
             lockedChars,
-            MAX_CONTEXT_ALTS_PER_LETTER
+            Infinity
           );
-          if (alternatives.length === 0) continue;
+          if (allAlternatives.length === 0) continue;
+
+          const leftEligible = Boolean(leftMetric?.eligible);
+          const rightEligible = Boolean(rightMetric?.eligible);
+          const leftGlyph = tokenIdx > 0 ? bestGlyphs[tokenIdx - 1] : null;
+          const rightGlyph = tokenIdx + 1 < n ? bestGlyphs[tokenIdx + 1] : null;
+          const gapBeforeU = baseGapU + (bestShifts[tokenIdx] ?? 0) * 40;
+          const gapAfterU = baseGapU + (bestShifts[tokenIdx + 1] ?? 0) * 40;
+          const remainingWidthBudgetU = Number.isFinite(budget)
+            ? Math.max(0, budget - bestShiftSum - bestGlyphWidthDelta) * 40
+            : Infinity;
+
+          // Cheap geometric pre-ranking across ALL compatible alternatives (invariant to id and array order)
+          const rankedAlts = allAlternatives
+            .map((alt) => ({
+              alt,
+              ...scoreCandidateByCheapGeometry({
+                alt,
+                currentGlyph: bestGlyphs[tokenIdx],
+                leftGlyph,
+                rightGlyph,
+                leftEligible,
+                rightEligible,
+                gapBeforeU,
+                gapAfterU,
+                remainingWidthBudgetU,
+                lineStepMm,
+                effectiveXHeightMm,
+                cursiveJoin: bank.style.cursiveJoin,
+              }),
+            }))
+            .sort((a, b) => a.score - b.score || a.geomTieKey - b.geomTieKey);
+
+          // Allocate budget dynamically: a single modifiable position with 7 forms evaluates all 6 alts!
+          const remainingBudget = MAX_CONTEXT_EVALS_PER_WORD - contextPlanEvals;
+          const remainingPositions = prioritizedPositions.length - pOrder;
+          const perPosLimit =
+            remainingPositions <= 1
+              ? Math.min(rankedAlts.length, remainingBudget)
+              : Math.min(
+                  rankedAlts.length,
+                  Math.max(2, Math.ceil(remainingBudget / remainingPositions))
+                );
 
           let bestLocal: {
             glyphs: GlyphSample[];
@@ -2120,6 +2833,8 @@ export function optimizeWordTrajectorySpacing(
             geom: PlacedTrajectoryWordGeometry;
             evalRes: WordPlacementEval;
             ctxEval: ContextualWordEvaluation;
+            comparableScore: number;
+            geomTieKey: number;
             bounds: ReturnType<typeof computePlacedWordInkBoundsMm>;
             widthDelta: number;
             fitsLeft: boolean;
@@ -2127,9 +2842,9 @@ export function optimizeWordTrajectorySpacing(
             reason: ContextualSwapReason;
           } | null = null;
 
-          for (const alt of alternatives) {
-            if (contextEvals >= MAX_CONTEXT_EVALS_PER_WORD) break;
-            contextEvals++;
+          for (let aIdx = 0; aIdx < perPosLimit; aIdx++) {
+            if (contextPlanEvals >= MAX_CONTEXT_EVALS_PER_WORD) break;
+            const { alt, geomTieKey } = rankedAlts[aIdx];
 
             const candGlyphs = bestGlyphs.slice();
             candGlyphs[tokenIdx] = alt;
@@ -2137,8 +2852,12 @@ export function optimizeWordTrajectorySpacing(
             const widthDelta = candSumWidth - baseSumWidth;
             if (Math.max(0, widthDelta) + bestShiftSum > budget + 1e-9) continue;
 
+            contextPlanEvals++;
+
             const candBelowU =
-              typeof explicitBelowU === 'number' && Number.isFinite(explicitBelowU) && explicitBelowU > 0
+              typeof explicitBelowU === 'number' &&
+              Number.isFinite(explicitBelowU) &&
+              explicitBelowU > 0
                 ? Math.max(explicitBelowU, computeNaturalBelowU(candGlyphs, tokenPlans))
                 : undefined;
 
@@ -2210,25 +2929,42 @@ export function optimizeWordTrajectorySpacing(
             }
             if (violatesNeighborGuard) continue;
 
-            // Guard 4: Require meaningful contextual improvement; ties keep original for diversity/determinism
-            const threshold = bestLocal ? bestLocal.ctxEval.totalScore - 1e-4 : bestCtxEval.totalScore - CONTEXT_MIN_GAIN;
-            if (candCtxEval.totalScore >= threshold) continue;
+            // Guard 4: Comparable feature comparison (never rewards missing slant reliability);
+            // ties keep original (preserving diversity + determinism).
+            const { comparableCandTotal, comparableSlantGain } = comparableCandidateScore(
+              bestCtxEval,
+              candCtxEval,
+              tokenIdx
+            );
+            const baselineThreshold = bestCtxEval.totalScore - CONTEXT_MIN_GAIN;
+            if (comparableCandTotal >= baselineThreshold) continue;
+            if (bestLocal) {
+              if (comparableCandTotal > bestLocal.comparableScore + 1e-4) continue;
+              if (
+                Math.abs(comparableCandTotal - bestLocal.comparableScore) <= 1e-4 &&
+                geomTieKey >= bestLocal.geomTieKey
+              ) {
+                continue;
+              }
+            }
 
-            // Classify concrete reason for decision audit
-            const slantGain = bestCtxEval.totalSlantPenalty - candCtxEval.totalSlantPenalty;
             const leftImproved =
               tokenIdx > 0 &&
               bestCtxEval.pairMetrics[tokenIdx - 1].eligible &&
-              candCtxEval.pairMetrics[tokenIdx - 1].score < bestCtxEval.pairMetrics[tokenIdx - 1].score - 0.5;
+              candCtxEval.pairMetrics[tokenIdx - 1].score <
+                bestCtxEval.pairMetrics[tokenIdx - 1].score - 0.5;
             const rightImproved =
               tokenIdx < bestCtxEval.pairMetrics.length &&
               bestCtxEval.pairMetrics[tokenIdx].eligible &&
-              candCtxEval.pairMetrics[tokenIdx].score < bestCtxEval.pairMetrics[tokenIdx].score - 0.5;
+              candCtxEval.pairMetrics[tokenIdx].score <
+                bestCtxEval.pairMetrics[tokenIdx].score - 0.5;
             const replacedAwkwardWithLift = touchedPairs.some(
-              (pIdx) => bestCtxEval.pairMetrics[pIdx].isAwkwardActive && !candCtxEval.pairMetrics[pIdx].isActive
+              (pIdx) =>
+                bestCtxEval.pairMetrics[pIdx].isAwkwardActive &&
+                !candCtxEval.pairMetrics[pIdx].isActive
             );
             const reason: ContextualSwapReason =
-              slantGain >= 1.2 && !leftImproved && !rightImproved
+              comparableSlantGain >= 1.2 && !leftImproved && !rightImproved
                 ? 'anomalous-slant-alignment'
                 : replacedAwkwardWithLift
                   ? 'cleaner-pen-lift'
@@ -2242,6 +2978,8 @@ export function optimizeWordTrajectorySpacing(
               geom: candGeom,
               evalRes: candEval,
               ctxEval: candCtxEval,
+              comparableScore: comparableCandTotal,
+              geomTieKey,
               bounds: candBounds,
               widthDelta,
               fitsLeft: candFitsLeft,
@@ -2257,7 +2995,7 @@ export function optimizeWordTrajectorySpacing(
               toGlyphId: bestLocal.alt.id,
               reason: bestLocal.reason,
               scoreBefore: Number(bestCtxEval.totalScore.toFixed(3)),
-              scoreAfter: Number(bestLocal.ctxEval.totalScore.toFixed(3)),
+              scoreAfter: Number(bestLocal.comparableScore.toFixed(3)),
             });
             bestGlyphs = bestLocal.glyphs;
             bestPlacedGeom = bestLocal.geom;
@@ -2332,6 +3070,7 @@ export function optimizeWordTrajectorySpacing(
     unresolvedConflict: unresolvedPairIndices.length > 0,
     unresolvedPairIndices,
     contextualSwaps,
+    contextPlanEvals,
   };
 
   if (!bankMap) {

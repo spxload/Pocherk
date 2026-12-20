@@ -1,7 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import type { GlyphPosition, GlyphSample, HandwritingBank, MatchedToken } from '../handwriting-bank/types';
 import { getPaperPreset } from '../layout-engine/paperPresets';
 import {
@@ -1091,21 +1089,103 @@ test('Task #08 §2: strict non-interference (Mode A, PNG, cursiveJoin=0, whole w
   assert.ok(long5Swaps.length > 0 && long5Swaps.length <= 12);
 });
 
-test('Task #08 §2: built-in trajectory bank long-document compose stays fast and deterministic without regressions', () => {
-  const bankPath = resolve(process.cwd(), 'public/handwriting/codex-bank.json');
-  const bank = JSON.parse(readFileSync(bankPath, 'utf-8')) as HandwritingBank;
+test('Task #08 §2 (autonomous): dense multi-variant trajectory bank long-document compose runs contextual swaps fast and deterministically', () => {
+  const letters = ['а', 'г', 'д', 'е', 'ж', 'и', 'к', 'н', 'о', 'п', 'р', 'с', 'т', 'у', 'щ'];
+  const glyphs: GlyphSample[] = [];
+  for (const ch of letters) {
+    // 3 dense trajectory variants per letter with distinct exit/entry heights & widths
+    glyphs.push(
+      makeTrajGlyph(`${ch}-awk`, ch, 40, 120, 80 / 120, [
+        interpolateStroke(
+          [
+            [6, 46],
+            [14, 76],
+            [24, 48],
+            [30, 76],
+            [34, 44],
+          ],
+          0.75
+        ),
+      ]),
+      makeTrajGlyph(`${ch}-mid`, ch, 38, 120, 80 / 120, [
+        interpolateStroke(
+          [
+            [6, 62],
+            [14, 44],
+            [18, 76],
+            [28, 46],
+            [34, 62],
+          ],
+          0.75
+        ),
+      ]),
+      makeTrajGlyph(`${ch}-smooth`, ch, 36, 120, 80 / 120, [
+        interpolateStroke(
+          [
+            [4, 72],
+            [14, 44],
+            [18, 76],
+            [26, 46],
+            [34, 72],
+          ],
+          0.75
+        ),
+      ])
+    );
+  }
+  const bank = makeBank(glyphs, { cursiveJoin: 0.9, useTrajectories: true });
   const paper = getPaperPreset('a5-grid-printbg');
   const paragraph =
-    'жду дугу и дорогу на уроке физики, где формула движения связывает скорость, ускорение и время без лишних пауз и разрывов в длинных конспектах.';
+    'жду дугу и щуку, дуга и дорога на уроке физики, где формула движения связывает скорость, ускорение и время без лишних пауз и разрывов.';
   const longText = Array.from({ length: 24 }, (_, idx) => `${idx + 1}. ${paragraph}`).join('\n');
 
+  assert.ok(
+    bank.glyphs.every((g) => Array.isArray(g.penPaths) && g.penPaths.length > 0),
+    'autonomous test bank must have real trajectory paths'
+  );
+
   const t0 = performance.now();
-  const doc = composeHandwrittenDocument(longText, bank, paper, 2026, {
+  const doc1 = composeHandwrittenDocument(longText, bank, paper, 2026, {
     enableCodexEngine: true,
   });
-  const elapsedMs = performance.now() - t0;
+  const coldMs = performance.now() - t0;
 
-  assert.ok(doc.pages.length >= 2, `expected multi-page document, got ${doc.pages.length} pages`);
-  assert.ok(elapsedMs < 8000, `long document compose took too long: ${elapsedMs.toFixed(1)} ms`);
+  const t1 = performance.now();
+  const doc2 = composeHandwrittenDocument(longText, bank, paper, 2026, {
+    enableCodexEngine: true,
+  });
+  const warmMs = performance.now() - t1;
+
+  assert.ok(doc1.pages.length >= 2, `expected multi-page document, got ${doc1.pages.length} pages`);
+  assert.ok(coldMs < 8000, `cold long document compose took too long: ${coldMs.toFixed(1)} ms`);
+  assert.ok(warmMs < 8000, `warm long document compose took too long: ${warmMs.toFixed(1)} ms`);
+
+  const extractSignature = (doc: ComposedDocument) =>
+    doc.pages.map((p) =>
+      p.lines.map((l) =>
+        l.words.map((w) => ({
+          ids: w.tokens.map((t) => t.glyph?.id ?? t.text),
+          shifts: w.trajectoryPairShifts ?? [],
+          swaps: w.trajectoryContextSwaps ?? 0,
+        }))
+      )
+    );
+
+  const sig1 = extractSignature(doc1);
+  const sig2 = extractSignature(doc2);
+  assert.deepEqual(sig1, sig2, 'repeated compose must produce identical forms, shifts, and pages');
+
+  let totalContextualSwaps = 0;
+  for (const page of doc1.pages) {
+    for (const line of page.lines) {
+      for (const word of line.words) {
+        totalContextualSwaps += word.trajectoryContextSwaps ?? 0;
+      }
+    }
+  }
+  assert.ok(
+    totalContextualSwaps > 0,
+    'autonomous trajectory benchmark must exercise actual contextual form selection'
+  );
   assert.equal(typeof plan, 'function');
 });

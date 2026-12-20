@@ -502,7 +502,8 @@ export default function App() {
           className="bg-red-700 text-white text-xs font-medium px-4 py-2 flex flex-wrap items-center justify-center gap-3 shrink-0"
         >
           <span>
-            {pendingOverflowExport.guard.summary} ({pendingOverflowExport.guard.count}, стр.{' '}
+            {pendingOverflowExport.guard.summary} (затронуто стр.:{' '}
+            {pendingOverflowExport.guard.affectedPageCount}, стр.{' '}
             {pendingOverflowExport.guard.pages.join(', ')}, макс. выход +
             {pendingOverflowExport.guard.maxOverflowMm.toFixed(2)} мм). Экспорт с риском обрезки
             приостановлен.

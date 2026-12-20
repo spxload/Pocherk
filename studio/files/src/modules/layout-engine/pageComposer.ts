@@ -90,6 +90,10 @@ export interface PlacedWord {
   trajectoryInterlineConflict?: boolean;
   /** Diagnostic flag when a loop/stroke collision could not be resolved within available width / locked forms */
   trajectoryUnresolvedConflict?: boolean;
+  /** Number of contextual glyph form swaps applied by step 3C (strictly numeric) */
+  trajectoryContextSwaps?: number;
+  /** Number of expensive penMotion.plan() candidate evaluations spent in step 3C (strictly numeric) */
+  trajectoryContextPlanEvals?: number;
 }
 
 export interface ComposedLine {
@@ -373,6 +377,8 @@ interface MeasuredWordPlan {
   trajectoryTokenPlans?: TrajectoryTokenPlacement[];
   trajectoryBelowU?: number;
   trajectoryUnresolvedConflict?: boolean;
+  trajectoryContextSwaps?: number;
+  trajectoryContextPlanEvals?: number;
 }
 
 function measureWordWithTrajectorySpacing(params: {
@@ -553,6 +559,12 @@ function measureWordWithTrajectorySpacing(params: {
     trajectoryTokenPlans: tokenPlans,
     trajectoryBelowU: finalBelowU,
     ...(spacing.unresolvedConflict ? { trajectoryUnresolvedConflict: true } : {}),
+    ...(spacing.contextualSwaps && spacing.contextualSwaps.length > 0
+      ? { trajectoryContextSwaps: spacing.contextualSwaps.length }
+      : {}),
+    ...(typeof spacing.contextPlanEvals === 'number' && spacing.contextPlanEvals > 0
+      ? { trajectoryContextPlanEvals: spacing.contextPlanEvals }
+      : {}),
   };
 }
 
@@ -1958,6 +1970,12 @@ export function composeHandwrittenDocument(
             : {}),
           ...(measuredLine.trajectoryUnresolvedConflict
             ? { trajectoryUnresolvedConflict: true }
+            : {}),
+          ...(typeof measuredLine.trajectoryContextSwaps === 'number'
+            ? { trajectoryContextSwaps: measuredLine.trajectoryContextSwaps }
+            : {}),
+          ...(typeof measuredLine.trajectoryContextPlanEvals === 'number'
+            ? { trajectoryContextPlanEvals: measuredLine.trajectoryContextPlanEvals }
             : {}),
         });
         prevWordAdvanceEndMm = placedWordXMm + wordWidthMm;

@@ -119,9 +119,15 @@ export interface MergedOutputBoundaryGuard {
   hasBlockingOverflow: boolean;
   /** Deduplicated sorted page numbers across compose + render checks */
   pages: number[];
+  /** Unique number of affected pages across compose + render checks */
+  affectedPageCount: number;
+  /** Separate count of compose-time blocking diagnostics */
+  composeViolationCount: number;
+  /** Separate count of render-time boundary violations (never suppressed when compose also flags the same page) */
+  renderViolationCount: number;
   /** Maximum confirmed overflow across compose diagnostics and actual render (mm) */
   maxOverflowMm: number;
-  /** Deduplicated violation count (pages or distinct diagnostic items) */
+  /** Backward-compatible summary count: unique affected page count (no 1:1 cross-stage violation key) */
   count: number;
   hasIndivisibleOverflow: boolean;
   hasOutputBoundsOverflow: boolean;
@@ -138,6 +144,9 @@ export function isBlockingComposeDiagnostic(diag: LayoutDiagnostic): boolean {
 /**
  * Merges compose-time blocking diagnostics with actual render-time onWordRendered boundary
  * violations into a single deduplicated summary (strictly numeric, never logging word strings).
+ * Without a 1:1 cross-stage violation key, reports unique affected page count plus separate
+ * composeViolationCount / renderViolationCount so render violations on a page with a compose
+ * diagnostic are never silently discarded.
  */
 export function mergeComposeAndRenderBoundaryAudit(
   diagnostics: readonly LayoutDiagnostic[],
@@ -158,23 +167,19 @@ export function mergeComposeAndRenderBoundaryAudit(
   }
 
   const pages = [...pageSet].sort((a, b) => a - b);
+  const affectedPageCount = pages.length;
+  const composeViolationCount = composeBlocking.length;
+  const renderViolationCount = renderAudit.byPage.reduce((acc, p) => acc + p.violationCount, 0);
+
   const hasIndivisibleOverflow = composeBlocking.some(
     (d) => d.code === 'indivisible-char-overflow'
   );
   const hasOutputBoundsOverflow = composeBlocking.some(
     (d) => d.code === 'output-bounds-overflow'
   );
-  const hasRenderConfirmedOverflow = renderAudit.hasOverflow;
+  const hasRenderConfirmedOverflow = renderAudit.hasOverflow || renderViolationCount > 0;
   const hasExactContourOverflow = renderAudit.hasExactContourOverflow;
   const hasFallbackEstimatedOverflow = renderAudit.hasFallbackEstimatedOverflow;
-
-  // Deduplicate counts per page when both compose & render flag the same page
-  const composeOnlyPageCount = composeBlocking.length;
-  const renderExtraCount = renderAudit.byPage.reduce((acc, p) => {
-    const alreadyInCompose = composeBlocking.some((d) => d.pageNumber === p.pageNumber);
-    return acc + (alreadyInCompose ? 0 : p.violationCount);
-  }, 0);
-  const count = composeOnlyPageCount + renderExtraCount;
 
   const parts: string[] = [];
   if (hasIndivisibleOverflow) parts.push('неделимый символ шире границы');
@@ -197,10 +202,13 @@ export function mergeComposeAndRenderBoundaryAudit(
     : '';
 
   return {
-    hasBlockingOverflow: pages.length > 0,
+    hasBlockingOverflow: affectedPageCount > 0,
     pages,
+    affectedPageCount,
+    composeViolationCount,
+    renderViolationCount,
     maxOverflowMm: Number(maxOverflowMm.toFixed(3)),
-    count,
+    count: affectedPageCount,
     hasIndivisibleOverflow,
     hasOutputBoundsOverflow,
     hasRenderConfirmedOverflow,
