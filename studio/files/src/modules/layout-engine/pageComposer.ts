@@ -94,6 +94,10 @@ export interface PlacedWord {
   trajectoryContextSwaps?: number;
   /** Number of expensive penMotion.plan() candidate evaluations spent in step 3C (strictly numeric) */
   trajectoryContextPlanEvals?: number;
+  /** Number of NEW Step 3C plan() evaluations executed on this compose call (0 on cache hit) */
+  trajectoryFreshContextPlanEvals?: number;
+  /** True when word spacing was served from cache */
+  trajectoryCacheHit?: boolean;
 }
 
 export interface ComposedLine {
@@ -379,6 +383,8 @@ interface MeasuredWordPlan {
   trajectoryUnresolvedConflict?: boolean;
   trajectoryContextSwaps?: number;
   trajectoryContextPlanEvals?: number;
+  trajectoryFreshContextPlanEvals?: number;
+  trajectoryCacheHit?: boolean;
 }
 
 function measureWordWithTrajectorySpacing(params: {
@@ -565,6 +571,10 @@ function measureWordWithTrajectorySpacing(params: {
     ...(typeof spacing.contextPlanEvals === 'number' && spacing.contextPlanEvals > 0
       ? { trajectoryContextPlanEvals: spacing.contextPlanEvals }
       : {}),
+    ...(typeof spacing.freshContextPlanEvals === 'number'
+      ? { trajectoryFreshContextPlanEvals: spacing.freshContextPlanEvals }
+      : {}),
+    ...(spacing.cacheHit ? { trajectoryCacheHit: true } : {}),
   };
 }
 
@@ -1977,6 +1987,10 @@ export function composeHandwrittenDocument(
           ...(typeof measuredLine.trajectoryContextPlanEvals === 'number'
             ? { trajectoryContextPlanEvals: measuredLine.trajectoryContextPlanEvals }
             : {}),
+          ...(typeof measuredLine.trajectoryFreshContextPlanEvals === 'number'
+            ? { trajectoryFreshContextPlanEvals: measuredLine.trajectoryFreshContextPlanEvals }
+            : {}),
+          ...(measuredLine.trajectoryCacheHit ? { trajectoryCacheHit: true } : {}),
         });
         prevWordAdvanceEndMm = placedWordXMm + wordWidthMm;
         prevWordInkRightEndMm = Math.max(
