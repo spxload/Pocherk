@@ -33,13 +33,11 @@ import {
   type PaperCalibration,
 } from './modules/layout-engine/paperPresets';
 import { SAMPLE_CONSPECT_TEXT } from './modules/layout-engine/textParser';
-import {
-  composeHandwrittenDocument,
-  createBrowserFallbackTextMeasurer,
-} from './modules/layout-engine/pageComposer';
+import { createBrowserFallbackTextMeasurer } from './modules/layout-engine/pageComposer';
 import {
   buildParsedDocumentFromHandwrittenPages,
-  exportHandwrittenPagesToPdfBytes,
+  prepareGuardedHandwrittenOutput,
+  type MergedOutputBoundaryGuard,
 } from './modules/ink-renderer/handwritingPdfExporter';
 import {
   createPdfArtifact,
@@ -269,12 +267,14 @@ export default function App() {
 
   const [pendingOverflowExport, setPendingOverflowExport] = useState<{
     target: 'pdf' | 'duplex';
-    pages: number[];
-    count: number;
-    summary: string;
+    guard: MergedOutputBoundaryGuard;
   } | null>(null);
+  const docRevisionRef = useRef(0);
 
+  // Any change to document text, bank, paper calibration, seed, compare mode, or locked choices
+  // immediately invalidates and resets any prior overflow confirmation.
   useEffect(() => {
+    docRevisionRef.current += 1;
     setPendingOverflowExport(null);
   }, [text, paper, writingBank, seed, compareMode, choices]);
 
@@ -288,56 +288,36 @@ export default function App() {
     []
   );
 
-  const formatBlockingOverflowSummary = (
-    blocking: Array<{ code: string; pageNumber: number; message: string }>
-  ) => {
-    const hasIndivisible = blocking.some((d) => d.code === 'indivisible-char-overflow');
-    const hasOutputBounds = blocking.some((d) => d.code === 'output-bounds-overflow');
-    if (hasIndivisible && hasOutputBounds) {
-      return 'Неделимый символ шире границы и выход за границы вывода';
-    }
-    if (hasOutputBounds) {
-      return 'Выход за границы вывода (риск обрезки нижней петли или строки таблицы)';
-    }
-    return 'Неделимый символ шире границы';
-  };
-
   const handleExportConspectPdf = async (allowOverflow = false) => {
     if (!writingBank) {
       showNotice('Банк C ещё не загружен — импортируйте JSON или переключитесь на A/B.');
       return;
     }
+    const startRev = docRevisionRef.current;
     setIsExportingPdf(true);
     try {
-      const composed = composeHandwrittenDocument(text, writingBank, paper, seed, {
+      const outcome = await prepareGuardedHandwrittenOutput({
+        text,
+        bank: writingBank,
+        paper,
+        seed,
         enableCodexEngine,
         lockedChars,
+        allowOverflow,
         measureFallbackTextWidthMm,
+        createFallbackMeasurer: createBrowserFallbackTextMeasurer,
       });
-      const overflowDiags = composed.diagnostics.filter(
-        (d) => d.code === 'indivisible-char-overflow' || d.code === 'output-bounds-overflow'
-      );
-      if (overflowDiags.length > 0 && !allowOverflow) {
-        const affectedPages = [...new Set(overflowDiags.map((d) => d.pageNumber))].sort(
-          (a, b) => a - b
-        );
+      if (docRevisionRef.current !== startRev) {
+        return;
+      }
+      if (outcome.status === 'blocked') {
         setPendingOverflowExport({
           target: 'pdf',
-          pages: affectedPages,
-          count: overflowDiags.length,
-          summary: formatBlockingOverflowSummary(overflowDiags),
+          guard: outcome.guard,
         });
         return;
       }
       setPendingOverflowExport(null);
-      const bytes = await exportHandwrittenPagesToPdfBytes(
-        composed.pages,
-        writingBank,
-        paper,
-        seed,
-        undefined,
-        enableCodexEngine
-      );
       const formatTag =
         paper.paperFormat === 'A5' && paper.printA5OnA4WithBleed
           ? 'a5_na_a4_bleed'
@@ -347,8 +327,8 @@ export default function App() {
           ? 'A5 на листе A4 (+3 мм вылет)'
           : paper.paperFormat;
       const artifact = createPdfArtifact(
-        bytes,
-        `konspekt_${formatTag}_${composed.pages.length}str.pdf`
+        outcome.bytes,
+        `konspekt_${formatTag}_${outcome.composed.pages.length}str.pdf`
       );
       if (isTouchIosDevice() || isStandaloneMode()) {
         const res = await sharePdfArtifact(artifact);
@@ -358,7 +338,7 @@ export default function App() {
       } else {
         triggerPdfAnchorDownload(artifact.url, artifact.fileName);
       }
-      showNotice(`PDF готов (${composed.pages.length} стр., ${formatHuman}, 1:1 мм).`);
+      showNotice(`PDF готов (${outcome.composed.pages.length} стр., ${formatHuman}, 1:1 мм).`);
       setTimeout(() => URL.revokeObjectURL(artifact.url), 60_000);
     } catch (err) {
       showNotice(err instanceof Error ? err.message : 'Ошибка сборки PDF.');
@@ -372,25 +352,27 @@ export default function App() {
       showNotice('Банк C ещё не загружен — импортируйте JSON или переключитесь на A/B.');
       return;
     }
+    const startRev = docRevisionRef.current;
     setIsExportingPdf(true);
     try {
-      const composed = composeHandwrittenDocument(text, writingBank, paper, seed, {
+      const outcome = await prepareGuardedHandwrittenOutput({
+        text,
+        bank: writingBank,
+        paper,
+        seed,
         enableCodexEngine,
         lockedChars,
+        allowOverflow,
         measureFallbackTextWidthMm,
+        createFallbackMeasurer: createBrowserFallbackTextMeasurer,
       });
-      const overflowDiags = composed.diagnostics.filter(
-        (d) => d.code === 'indivisible-char-overflow' || d.code === 'output-bounds-overflow'
-      );
-      if (overflowDiags.length > 0 && !allowOverflow) {
-        const affectedPages = [...new Set(overflowDiags.map((d) => d.pageNumber))].sort(
-          (a, b) => a - b
-        );
+      if (docRevisionRef.current !== startRev) {
+        return;
+      }
+      if (outcome.status === 'blocked') {
         setPendingOverflowExport({
           target: 'duplex',
-          pages: affectedPages,
-          count: overflowDiags.length,
-          summary: formatBlockingOverflowSummary(overflowDiags),
+          guard: outcome.guard,
         });
         return;
       }
@@ -401,12 +383,16 @@ export default function App() {
         .find(Boolean);
       const parsedDoc = await buildParsedDocumentFromHandwrittenPages(
         firstLine || 'Рукописный конспект',
-        composed.pages,
+        outcome.composed.pages,
         writingBank,
         paper,
         seed,
-        enableCodexEngine
+        enableCodexEngine,
+        outcome.bytes
       );
+      if (docRevisionRef.current !== startRev) {
+        return;
+      }
       setIncomingDuplexDoc(parsedDoc);
       setActiveTab('duplex');
     } catch (err) {
@@ -516,8 +502,10 @@ export default function App() {
           className="bg-red-700 text-white text-xs font-medium px-4 py-2 flex flex-wrap items-center justify-center gap-3 shrink-0"
         >
           <span>
-            {pendingOverflowExport.summary} ({pendingOverflowExport.count}, стр.{' '}
-            {pendingOverflowExport.pages.join(', ')}). Экспорт с риском обрезки приостановлен.
+            {pendingOverflowExport.guard.summary} ({pendingOverflowExport.guard.count}, стр.{' '}
+            {pendingOverflowExport.guard.pages.join(', ')}, макс. выход +
+            {pendingOverflowExport.guard.maxOverflowMm.toFixed(2)} мм). Экспорт с риском обрезки
+            приостановлен.
           </span>
           <div className="flex items-center gap-2">
             <button

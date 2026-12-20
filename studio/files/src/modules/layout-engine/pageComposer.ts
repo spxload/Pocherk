@@ -152,6 +152,8 @@ export interface ComposedPage {
   tables: ComposedTable[];
 }
 
+export type ComposedDocument = ReturnType<typeof composeHandwrittenDocument>;
+
 export interface ComposeResult {
   pages: ComposedPage[];
   diagnostics: LayoutDiagnostic[];
@@ -245,7 +247,7 @@ function hashTextForSeed(text: string): number {
 
 const PNG_MAX_SPRITE_SCALE_JITTER = 1.015;
 const MIN_INK_TO_INK_GAP_MM = 0.35;
-const CELL_TOP_INK_PAD_MM = 0.55;
+const CELL_TOP_INK_PAD_MM = 0.95;
 const CELL_BOTTOM_INK_PAD_MM = 0.85;
 
 export type FallbackTextWidthMeasurer = (params: {
@@ -1391,8 +1393,19 @@ export function composeHandwrittenDocument(
           }
         }
 
-        // Measure FINAL vertical ink bounds AFTER top shift & interline resolution -> size row height from FINAL geometry!
-        const finalInkY = measureRowInkYBounds();
+        // Measure FINAL vertical ink bounds AFTER interline resolution (Review #07 P2):
+        // if an alternative glyph raised the top stroke above rowTopYMm + CELL_TOP_INK_PAD_MM,
+        // shift ALL baselines in the row downward and re-measure BOTH minY and maxY before sizing heightMm!
+        let finalInkY = measureRowInkYBounds();
+        if (Number.isFinite(finalInkY.minY) && finalInkY.minY < rowTopYMm + CELL_TOP_INK_PAD_MM - 1e-6) {
+          const extraTopShiftMm = rowTopYMm + CELL_TOP_INK_PAD_MM - finalInkY.minY;
+          for (const cell of cells) {
+            for (const cLine of cell.lines) {
+              cLine.baselineYMm += extraTopShiftMm;
+            }
+          }
+          finalInkY = measureRowInkYBounds();
+        }
         const baseHeightMm =
           cellTopPadMm +
           (maxCellLines - 1) * cellLineStepMm +

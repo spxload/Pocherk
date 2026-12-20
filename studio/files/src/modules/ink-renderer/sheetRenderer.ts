@@ -229,6 +229,107 @@ export function accumulateWordRenderEvent(
     (summary.fallbackReasons[event.decision.reason] ?? 0) + 1;
 }
 
+export const RENDER_BOUNDARY_OVERFLOW_TOLERANCE_MM = 0.02;
+
+export interface PageRenderBoundaryFinding {
+  pageNumber: number;
+  side: 'front' | 'back';
+  maxOverflowMm: number;
+  violationCount: number;
+  hasExactContourOverflow: boolean;
+  hasFallbackEstimatedOverflow: boolean;
+  reasons: Array<'fallback-width-exceeded-budget' | 'hard-bound-exceeded'>;
+}
+
+export interface RenderBoundaryAudit {
+  hasOverflow: boolean;
+  maxOverflowMm: number;
+  totalViolations: number;
+  affectedPages: number[];
+  hasExactContourOverflow: boolean;
+  hasFallbackEstimatedOverflow: boolean;
+  byPage: PageRenderBoundaryFinding[];
+}
+
+export interface RenderBoundaryAccumulator {
+  record(pageNumber: number, side: 'front' | 'back', event: WordRenderExecutionEvent): void;
+  finalize(): RenderBoundaryAudit;
+}
+
+/**
+ * Collects ONLY numeric render-time boundary overflow telemetry from onWordRendered
+ * across one or more pages. Never retains word strings or user text.
+ */
+export function createRenderBoundaryAccumulator(
+  toleranceMm = RENDER_BOUNDARY_OVERFLOW_TOLERANCE_MM
+): RenderBoundaryAccumulator {
+  const byPageMap = new Map<number, PageRenderBoundaryFinding>();
+
+  return {
+    record(pageNumber, side, event) {
+      const overflowMm = event.confirmedBoundaryOverflowMm ?? 0;
+      if (!Number.isFinite(overflowMm) || overflowMm <= toleranceMm) return;
+
+      let entry = byPageMap.get(pageNumber);
+      if (!entry) {
+        entry = {
+          pageNumber,
+          side,
+          maxOverflowMm: 0,
+          violationCount: 0,
+          hasExactContourOverflow: false,
+          hasFallbackEstimatedOverflow: false,
+          reasons: [],
+        };
+        byPageMap.set(pageNumber, entry);
+      }
+
+      const roundedOverflow = Number(overflowMm.toFixed(4));
+      if (roundedOverflow > entry.maxOverflowMm) {
+        entry.maxOverflowMm = roundedOverflow;
+      }
+      entry.violationCount += 1;
+      if (event.boundaryGuarantee === 'trajectory-exact') {
+        entry.hasExactContourOverflow = true;
+      } else {
+        entry.hasFallbackEstimatedOverflow = true;
+      }
+      const reason =
+        event.boundaryViolationReason && event.boundaryViolationReason !== 'none'
+          ? event.boundaryViolationReason
+          : 'hard-bound-exceeded';
+      if (!entry.reasons.includes(reason)) {
+        entry.reasons.push(reason);
+      }
+    },
+
+    finalize(): RenderBoundaryAudit {
+      const byPage = [...byPageMap.values()].sort((a, b) => a.pageNumber - b.pageNumber);
+      let maxOverflowMm = 0;
+      let totalViolations = 0;
+      let hasExactContourOverflow = false;
+      let hasFallbackEstimatedOverflow = false;
+
+      for (const p of byPage) {
+        if (p.maxOverflowMm > maxOverflowMm) maxOverflowMm = p.maxOverflowMm;
+        totalViolations += p.violationCount;
+        if (p.hasExactContourOverflow) hasExactContourOverflow = true;
+        if (p.hasFallbackEstimatedOverflow) hasFallbackEstimatedOverflow = true;
+      }
+
+      return {
+        hasOverflow: totalViolations > 0,
+        maxOverflowMm: Number(maxOverflowMm.toFixed(4)),
+        totalViolations,
+        affectedPages: byPage.map((p) => p.pageNumber),
+        hasExactContourOverflow,
+        hasFallbackEstimatedOverflow,
+        byPage,
+      };
+    },
+  };
+}
+
 export function summarizePageRenderBreakdown(
   page: ComposedPage | null | undefined,
   bank: HandwritingBank | null | undefined,

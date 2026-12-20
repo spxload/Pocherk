@@ -43,6 +43,23 @@ export interface WordTrajectorySpacingParams {
   maxTiltDeg?: number;
   /** Optional set of characters explicitly locked by valid (char, id) user variant choices */
   lockedChars?: ReadonlySet<string>;
+  /** When true, skip Step 3C contextual swaps (used by post-layout interline resolution when testing explicit compact forms) */
+  disableContextualSwaps?: boolean;
+}
+
+export type ContextualSwapReason =
+  | 'smoother-join'
+  | 'anomalous-slant-alignment'
+  | 'cleaner-pen-lift'
+  | 'two-sided-seam-improvement';
+
+export interface ContextualGlyphSwapRecord {
+  tokenIndex: number;
+  fromGlyphId: string;
+  toGlyphId: string;
+  reason: ContextualSwapReason;
+  scoreBefore: number;
+  scoreAfter: number;
 }
 
 export interface WordTrajectorySpacingResult {
@@ -81,6 +98,8 @@ export interface WordTrajectorySpacingResult {
   adjustedPairIndices: number[];
   unresolvedConflict: boolean;
   unresolvedPairIndices: number[];
+  /** Records of any contextual form selections made in B/C trajectory mode (even without collisions) */
+  contextualSwaps?: ContextualGlyphSwapRecord[];
 }
 
 type PlacedTrajectoryGlyph = ReturnType<typeof place>;
@@ -929,6 +948,7 @@ function zeroResult(
     adjustedPairIndices: [],
     unresolvedConflict: false,
     unresolvedPairIndices: [],
+    contextualSwaps: [],
   };
 }
 
@@ -940,8 +960,304 @@ function cloneResult(r: WordTrajectorySpacingResult): WordTrajectorySpacingResul
     replacedTokenIndices: r.replacedTokenIndices.slice(),
     adjustedPairIndices: r.adjustedPairIndices.slice(),
     unresolvedPairIndices: r.unresolvedPairIndices.slice(),
+    contextualSwaps: r.contextualSwaps ? r.contextualSwaps.map((s) => ({ ...s })) : [],
   };
 }
+
+export interface GlyphBodySlantEstimate {
+  /** Forward-leaning slant in degrees (+ = right/italic lean, - = backward lean, 0 = upright) */
+  slantDeg: number;
+  /** True only when the glyph has sufficient coherent vertical stem strokes to determine slant reliably */
+  reliable: boolean;
+}
+
+const glyphSlantCache = new WeakMap<GlyphSample, GlyphBodySlantEstimate>();
+
+/**
+ * Estimates the principal body stem slant of a trajectory glyph (in degrees).
+ * Returns reliable=false for round, horizontal, or short-stem letters so slant
+ * comparison never fires on ambiguous shapes.
+ */
+export function estimateGlyphBodySlant(glyph: GlyphSample): GlyphBodySlantEstimate {
+  const cached = glyphSlantCache.get(glyph);
+  if (cached) return cached;
+
+  if (!glyph.penPaths || glyph.penPaths.length === 0 || glyph.refXHeightPx <= 0) {
+    const res = { slantDeg: 0, reliable: false };
+    glyphSlantCache.set(glyph, res);
+    return res;
+  }
+
+  const baseU = glyph.height * glyph.baselineRatio;
+  const scaleTo40 = 40 / glyph.refXHeightPx;
+  let sumSin = 0;
+  let sumCos = 0;
+  let sumWeight = 0;
+
+  for (const stroke of glyph.penPaths) {
+    for (let i = 1; i < stroke.length; i++) {
+      const p0 = stroke[i - 1];
+      const p1 = stroke[i];
+      const x0 = (p0[0] / 4) * scaleTo40;
+      const y0 = (p0[1] / 4 - baseU) * scaleTo40;
+      const x1 = (p1[0] / 4) * scaleTo40;
+      const y1 = (p1[1] / 4 - baseU) * scaleTo40;
+      const midY = (y0 + y1) * 0.5;
+      // Only consider main body vertical stems strictly above baseline (x-height band [-42, 0])
+      // so deep descender loops never skew body slant estimation.
+      if (midY < -42 || midY > 0) continue;
+
+      let dx = x1 - x0;
+      let dy = y1 - y0;
+      const absDx = Math.abs(dx);
+      const absDy = Math.abs(dy);
+      const segLen = Math.hypot(dx, dy);
+      if (segLen < 1.1 || absDy < absDx * 1.05) continue;
+
+      // Orient upward (dy < 0) so right-leaning cursive has dx > 0 -> positive slantDeg
+      if (dy > 0) {
+        dx = -dx;
+        dy = -dy;
+      }
+      const theta = Math.atan2(dx, -dy);
+      if (Math.abs(theta) > (55 * Math.PI) / 180) continue;
+
+      sumSin += absDy * Math.sin(theta);
+      sumCos += absDy * Math.cos(theta);
+      sumWeight += absDy;
+    }
+  }
+
+  const resultant = sumWeight > 1e-6 ? Math.hypot(sumSin, sumCos) / sumWeight : 0;
+  const reliable = sumWeight >= 22 && resultant >= 0.72;
+  const slantDeg = reliable ? (Math.atan2(sumSin, sumCos) * 180) / Math.PI : 0;
+  const out: GlyphBodySlantEstimate = {
+    slantDeg: Number(slantDeg.toFixed(2)),
+    reliable,
+  };
+  glyphSlantCache.set(glyph, out);
+  return out;
+}
+
+interface LinkSeamMetrics {
+  eligible: boolean;
+  isActive: boolean;
+  isGoodActive: boolean;
+  isAwkwardActive: boolean;
+  score: number;
+  planCost: number;
+  connectorLen: number;
+  heightDrop: number;
+  seamAngleDiff: number;
+}
+
+function wrapAngleDiffRad(a: number, b: number): number {
+  let d = Math.abs(a - b) % (2 * Math.PI);
+  if (d > Math.PI) d = 2 * Math.PI - d;
+  return d;
+}
+
+function localStrokeTangentRad(
+  main: readonly TrajectoryPoint[],
+  idx: number,
+  towardsEnd: boolean
+): number | null {
+  if (main.length < 2) return null;
+  const clamped = Math.max(0, Math.min(main.length - 1, idx));
+  const p = main[clamped];
+  const step = towardsEnd ? -1 : 1;
+  let q = main[Math.max(0, Math.min(main.length - 1, clamped + step * 8))];
+  if (Math.hypot(q.x - p.x, q.y - p.y) < 1.8) {
+    q = main[Math.max(0, Math.min(main.length - 1, clamped - step * 8))];
+  }
+  const dx = towardsEnd ? p.x - q.x : q.x - p.x;
+  const dy = towardsEnd ? p.y - q.y : q.y - p.y;
+  if (Math.hypot(dx, dy) < 0.8) return null;
+  return Math.atan2(dy, dx);
+}
+
+/**
+ * Evaluates a single adjacent boundary from penMotion.plan() in whole-word context:
+ * - active link cost, connector length, height drop, and entry/exit direction continuity;
+ * - natural pen lift scored neutrally so we NEVER swap just to force more connections.
+ */
+function measureLinkSeamQuality(
+  left: PlacedTrajectoryGlyph,
+  right: PlacedTrajectoryGlyph,
+  link: PlannedLink | undefined,
+  cursiveJoin: number
+): LinkSeamMetrics {
+  if (!isPairEligibleForSpacing(left, right)) {
+    return {
+      eligible: false,
+      isActive: false,
+      isGoodActive: false,
+      isAwkwardActive: false,
+      score: 0,
+      planCost: 0,
+      connectorLen: 0,
+      heightDrop: 0,
+      seamAngleDiff: 0,
+    };
+  }
+
+  const strength = Math.max(0.25, cursiveJoin);
+  // Neutral natural pen-lift baseline: genuinely smooth links (< 11) beat lift cleanly,
+  // whereas awkward/stretched links (> 13) do NOT beat a clean natural lift.
+  const naturalLiftBaseline = 12.2 * strength;
+
+  if (!link || !link.pts || link.pts.length < 2) {
+    return {
+      eligible: true,
+      isActive: false,
+      isGoodActive: false,
+      isAwkwardActive: false,
+      score: naturalLiftBaseline,
+      planCost: link?.cost ?? 18 * strength,
+      connectorLen: 0,
+      heightDrop: 0,
+      seamAngleDiff: 0,
+    };
+  }
+
+  const pts = link.pts;
+  let connectorLen = 0;
+  for (let i = 1; i < pts.length; i++) {
+    connectorLen += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+  }
+  const firstPt = pts[0];
+  const lastPt = pts[pts.length - 1];
+  const heightDrop = Math.abs(lastPt.y - firstPt.y);
+
+  const linkStartAngle = Math.atan2(pts[1].y - firstPt.y, pts[1].x - firstPt.x);
+  const linkEndAngle = Math.atan2(
+    lastPt.y - pts[pts.length - 2].y,
+    lastPt.x - pts[pts.length - 2].x
+  );
+  const exitTan =
+    typeof link.first === 'number' ? localStrokeTangentRad(left.main, link.first, true) : null;
+  const entryTan =
+    typeof link.last === 'number' ? localStrokeTangentRad(right.main, link.last, false) : null;
+
+  // Use undirected tangent min-angle for robustness on bidirectional strokes
+  const exitDiff =
+    exitTan !== null
+      ? Math.min(
+          wrapAngleDiffRad(exitTan, linkStartAngle),
+          wrapAngleDiffRad(exitTan + Math.PI, linkStartAngle)
+        )
+      : 0;
+  const entryDiff =
+    entryTan !== null
+      ? Math.min(
+          wrapAngleDiffRad(entryTan, linkEndAngle),
+          wrapAngleDiffRad(entryTan + Math.PI, linkEndAngle)
+        )
+      : 0;
+  const seamAngleDiff = exitDiff + entryDiff;
+
+  const basePlanCost = link.cost ?? 12;
+  const lengthPenalty = Math.max(0, connectorLen - 22) * 0.28;
+  const dropPenalty = Math.max(0, heightDrop - 16) * 0.16;
+  const anglePenalty = seamAngleDiff * 1.1;
+  const score = basePlanCost + lengthPenalty + dropPenalty + anglePenalty;
+
+  const isGoodActive =
+    basePlanCost <= 10.5 * Math.max(0.5, strength) && connectorLen <= 28 && heightDrop <= 22;
+  const isAwkwardActive =
+    score > 13.2 * Math.max(0.5, strength) || connectorLen > 32 || heightDrop > 28;
+
+  return {
+    eligible: true,
+    isActive: true,
+    isGoodActive,
+    isAwkwardActive,
+    score,
+    planCost: basePlanCost,
+    connectorLen,
+    heightDrop,
+    seamAngleDiff,
+  };
+}
+
+interface ContextualWordEvaluation {
+  totalScore: number;
+  pairMetrics: LinkSeamMetrics[];
+  slantPenalties: number[];
+  totalSlantPenalty: number;
+}
+
+function evaluateContextualWordQuality(
+  placed: readonly PlacedTrajectoryGlyph[],
+  glyphs: readonly GlyphSample[],
+  evalRes: WordPlacementEval,
+  cursiveJoin: number
+): ContextualWordEvaluation {
+  const n = placed.length;
+  const pairMetrics: LinkSeamMetrics[] = [];
+  let seamTotal = 0;
+
+  for (let i = 1; i < n; i++) {
+    const m = measureLinkSeamQuality(placed[i - 1], placed[i], evalRes.route.links[i - 1], cursiveJoin);
+    pairMetrics.push(m);
+    seamTotal += m.score;
+  }
+
+  const slants = glyphs.map((g) => estimateGlyphBodySlant(g));
+  const slantPenalties = new Array<number>(n).fill(0);
+  let totalSlantPenalty = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (!slants[i].reliable) continue;
+    let refSum = 0;
+    let refCount = 0;
+    if (
+      i > 0 &&
+      slants[i - 1].reliable &&
+      placed[i - 1].letters > 0 &&
+      placed[i - 1].letters === placed[i].letters
+    ) {
+      refSum += slants[i - 1].slantDeg;
+      refCount++;
+    }
+    if (
+      i + 1 < n &&
+      slants[i + 1].reliable &&
+      placed[i + 1].letters > 0 &&
+      placed[i + 1].letters === placed[i].letters
+    ) {
+      refSum += slants[i + 1].slantDeg;
+      refCount++;
+    }
+    if (refCount === 0) continue;
+    const neighborSlant = refSum / refCount;
+    const diff = Math.abs(slants[i].slantDeg - neighborSlant);
+    // Tolerate natural handwriting variation up to 10 deg; penalize anomalous slant outliers
+    if (diff > 10) {
+      const p = Math.min(14, (diff - 10) * 0.42);
+      slantPenalties[i] = p;
+      totalSlantPenalty += p;
+    }
+  }
+
+  const collisionPenalty =
+    evalRes.loopIntersections * 50 +
+    evalRes.descenderCollision * 10 +
+    evalRes.collisionScore * 10;
+
+  return {
+    totalScore: seamTotal + totalSlantPenalty + collisionPenalty,
+    pairMetrics,
+    slantPenalties,
+    totalSlantPenalty,
+  };
+}
+
+const MAX_CONTEXT_POSITIONS = 10;
+const MAX_CONTEXT_ALTS_PER_LETTER = 3;
+const MAX_CONTEXT_EVALS_PER_WORD = 12;
+const MAX_CONTEXT_PASSES = 1;
+const CONTEXT_MIN_GAIN = 1.25;
 
 interface ShiftSearchOutcome {
   shifts: number[];
@@ -1230,6 +1546,7 @@ export function optimizeWordTrajectorySpacing(
     exactTiltDeg,
     maxTiltDeg = 2.0,
     lockedChars,
+    disableContextualSwaps = false,
   } = params;
 
   const n = tokens.length;
@@ -1329,7 +1646,8 @@ export function optimizeWordTrajectorySpacing(
         .join(';')
     : 'std';
 
-  const cacheKey = `${rawGlyphs.map((g) => g.id).join('|')}|${posKey}|${effectiveXHeightMm.toFixed(4)}|${widthScale.toFixed(4)}|${letterSpacing.toFixed(4)}|${bank.style.cursiveJoin.toFixed(3)}|${lineStepMm.toFixed(3)}|${belowKey}|${tiltKey}|${tokenPlansKey}|${budgetKey}|${leftKey}|${rightKey}|${lockedKey}`;
+  const ctxKey = disableContextualSwaps ? 'nc' : 'c';
+  const cacheKey = `${rawGlyphs.map((g) => g.id).join('|')}|${posKey}|${effectiveXHeightMm.toFixed(4)}|${widthScale.toFixed(4)}|${letterSpacing.toFixed(4)}|${bank.style.cursiveJoin.toFixed(3)}|${lineStepMm.toFixed(3)}|${belowKey}|${tiltKey}|${tokenPlansKey}|${budgetKey}|${leftKey}|${rightKey}|${lockedKey}|${ctxKey}`;
 
   let bankMap = spacingCache.get(bank);
   const cached = bankMap?.get(cacheKey);
@@ -1703,6 +2021,265 @@ export function optimizeWordTrajectorySpacing(
     bestGlyphWidthDelta = roundBest.widthDelta;
   }
 
+  // 3C. Contextual whole-word form selection in B/C trajectory mode (Task #08 §2):
+  // Even with ZERO collisions, evaluate unlocked lowercase letters with compatible alternatives
+  // using full-word penMotion.plan() context (entry + exit, height drop, direction continuity,
+  // connector length, natural lift neutrality, and reliable anomalous slant mismatch).
+  const contextualSwaps: ContextualGlyphSwapRecord[] = [];
+  if (!disableContextualSwaps && n >= 2 && bank.style.cursiveJoin > 0.05) {
+    const bankIndex = getBankCharIndex(bank);
+    let bestPlacedGeom = placeTrajectoryWord({
+      glyphs: bestGlyphs,
+      shiftsXHeight: bestShifts,
+      xHeightMm,
+      widthScale,
+      letterSpacing,
+      lineStepMm,
+      wordScale,
+      tokenPlans,
+      belowU: bestAppliedBelowU,
+    });
+
+    // Collect eligible lowercase unlocked positions that have >= 2 bank variants and a same-alphabet neighbor
+    const allEligiblePositions: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const tok = tokens[i];
+      if (tok.kind !== 'char' || bestGlyphs[i].kind !== 'char') continue;
+      if (lockedChars?.has(tok.text)) continue;
+      if (!/^\p{Ll}$/u.test(tok.text)) continue;
+      const bankPool = bankIndex.get(tok.text);
+      if (!bankPool || bankPool.length < 2) continue;
+      const hasLeftSameAlpha =
+        i > 0 && isPairEligibleForSpacing(bestPlacedGeom.placed[i - 1], bestPlacedGeom.placed[i]);
+      const hasRightSameAlpha =
+        i + 1 < n &&
+        isPairEligibleForSpacing(bestPlacedGeom.placed[i], bestPlacedGeom.placed[i + 1]);
+      if (!hasLeftSameAlpha && !hasRightSameAlpha) continue;
+      allEligiblePositions.push(i);
+    }
+
+    if (allEligiblePositions.length > 0) {
+      // Bound position count deterministically on very long words
+      let positionsToCheck = allEligiblePositions;
+      if (positionsToCheck.length > MAX_CONTEXT_POSITIONS) {
+        const sampled: number[] = [];
+        for (let k = 0; k < MAX_CONTEXT_POSITIONS; k++) {
+          const idx = Math.floor((k * positionsToCheck.length) / MAX_CONTEXT_POSITIONS);
+          sampled.push(positionsToCheck[idx]);
+        }
+        positionsToCheck = sampled;
+      }
+
+      let bestCtxEval = evaluateContextualWordQuality(
+        bestPlacedGeom.placed,
+        bestGlyphs,
+        bestEval,
+        bank.style.cursiveJoin
+      );
+      const bestShiftSum = bestShifts.reduce((a, b) => a + b, 0);
+      let contextEvals = 0;
+
+      for (
+        let pass = 0;
+        pass < MAX_CONTEXT_PASSES && contextEvals < MAX_CONTEXT_EVALS_PER_WORD;
+        pass++
+      ) {
+        let passChanged = false;
+
+        for (const tokenIdx of positionsToCheck) {
+          if (contextEvals >= MAX_CONTEXT_EVALS_PER_WORD) break;
+
+          // Skip letters whose adjacent eligible seams are already very smooth (low total seam score)
+          // AND whose slant matches neighbors — preserves natural diversity and keeps long docs fast.
+          const smoothEnoughThreshold = 7.2 * Math.max(0.25, bank.style.cursiveJoin);
+          const leftMetric = tokenIdx > 0 ? bestCtxEval.pairMetrics[tokenIdx - 1] : null;
+          const rightMetric =
+            tokenIdx < bestCtxEval.pairMetrics.length ? bestCtxEval.pairMetrics[tokenIdx] : null;
+          const leftNeedsWork = Boolean(
+            leftMetric?.eligible && (!leftMetric.isActive || leftMetric.score > smoothEnoughThreshold)
+          );
+          const rightNeedsWork = Boolean(
+            rightMetric?.eligible &&
+              (!rightMetric.isActive || rightMetric.score > smoothEnoughThreshold)
+          );
+          const slantNeedsWork = bestCtxEval.slantPenalties[tokenIdx] > 0;
+          if (!leftNeedsWork && !rightNeedsWork && !slantNeedsWork) continue;
+
+          const alternatives = getCompatibleTrajectoryAlternatives(
+            bank,
+            tokens[tokenIdx],
+            bestGlyphs[tokenIdx],
+            lockedChars,
+            MAX_CONTEXT_ALTS_PER_LETTER
+          );
+          if (alternatives.length === 0) continue;
+
+          let bestLocal: {
+            glyphs: GlyphSample[];
+            alt: GlyphSample;
+            geom: PlacedTrajectoryWordGeometry;
+            evalRes: WordPlacementEval;
+            ctxEval: ContextualWordEvaluation;
+            bounds: ReturnType<typeof computePlacedWordInkBoundsMm>;
+            widthDelta: number;
+            fitsLeft: boolean;
+            fitsRight: boolean;
+            reason: ContextualSwapReason;
+          } | null = null;
+
+          for (const alt of alternatives) {
+            if (contextEvals >= MAX_CONTEXT_EVALS_PER_WORD) break;
+            contextEvals++;
+
+            const candGlyphs = bestGlyphs.slice();
+            candGlyphs[tokenIdx] = alt;
+            const candSumWidth = candGlyphs.reduce((acc, g) => acc + glyphAdvanceXHeight(g), 0);
+            const widthDelta = candSumWidth - baseSumWidth;
+            if (Math.max(0, widthDelta) + bestShiftSum > budget + 1e-9) continue;
+
+            const candBelowU =
+              typeof explicitBelowU === 'number' && Number.isFinite(explicitBelowU) && explicitBelowU > 0
+                ? Math.max(explicitBelowU, computeNaturalBelowU(candGlyphs, tokenPlans))
+                : undefined;
+
+            const candGeom = placeTrajectoryWord({
+              glyphs: candGlyphs,
+              shiftsXHeight: bestShifts,
+              xHeightMm,
+              widthScale,
+              letterSpacing,
+              lineStepMm,
+              wordScale,
+              tokenPlans,
+              belowU: candBelowU,
+            });
+            const candEval = evaluateWordPlacement(
+              candGeom.placed,
+              bank.style.cursiveJoin,
+              bestShifts
+            );
+
+            // Guard 1: NEVER create or worsen any collision or loop intersection
+            if (createsOrWorsensBoundaryConflict(bestEval, candEval, tokenIdx)) continue;
+            if (candEval.loopIntersections > bestEval.loopIntersections) continue;
+            if (candEval.descenderCollision > bestEval.descenderCollision + 0.01) continue;
+            if (candEval.collisionScore > bestEval.collisionScore + 0.01) continue;
+
+            // Guard 2: NEVER violate left or right physical ink bounds
+            const candBounds = computePlacedWordInkBoundsMm(
+              candGeom.placed,
+              candGeom.cursorEndU,
+              candGeom.effectiveXHeightMm,
+              maxTiltDeg,
+              { exactTiltDeg, scaleMultiplier, route: candEval.route }
+            );
+            const candFitsLeft =
+              !Number.isFinite(leftBoundMm) || candBounds.leftMm >= leftBoundMm - 1e-6;
+            const candFitsRight =
+              !Number.isFinite(rightBoundMm) || candBounds.rightMm <= rightBoundMm + 1e-6;
+            if (bestFitsLeftBound && !candFitsLeft) continue;
+            if (bestFitsRightBound && !candFitsRight) continue;
+
+            const candCtxEval = evaluateContextualWordQuality(
+              candGeom.placed,
+              candGlyphs,
+              candEval,
+              bank.style.cursiveJoin
+            );
+
+            // Guard 3: NEVER break or materially degrade an already-good neighbor link,
+            // and NEVER replace a clean natural pen lift with an awkward/stretched forced connector!
+            let violatesNeighborGuard = false;
+            const touchedPairs = [tokenIdx - 1, tokenIdx].filter(
+              (pIdx) => pIdx >= 0 && pIdx < bestCtxEval.pairMetrics.length
+            );
+            for (const pIdx of touchedPairs) {
+              const beforeP = bestCtxEval.pairMetrics[pIdx];
+              const afterP = candCtxEval.pairMetrics[pIdx];
+              if (!beforeP.eligible) continue;
+              if (beforeP.isGoodActive) {
+                if (!afterP.isActive || afterP.score > beforeP.score + 2.0) {
+                  violatesNeighborGuard = true;
+                  break;
+                }
+              }
+              if (!beforeP.isActive && afterP.isActive && afterP.isAwkwardActive) {
+                violatesNeighborGuard = true;
+                break;
+              }
+            }
+            if (violatesNeighborGuard) continue;
+
+            // Guard 4: Require meaningful contextual improvement; ties keep original for diversity/determinism
+            const threshold = bestLocal ? bestLocal.ctxEval.totalScore - 1e-4 : bestCtxEval.totalScore - CONTEXT_MIN_GAIN;
+            if (candCtxEval.totalScore >= threshold) continue;
+
+            // Classify concrete reason for decision audit
+            const slantGain = bestCtxEval.totalSlantPenalty - candCtxEval.totalSlantPenalty;
+            const leftImproved =
+              tokenIdx > 0 &&
+              bestCtxEval.pairMetrics[tokenIdx - 1].eligible &&
+              candCtxEval.pairMetrics[tokenIdx - 1].score < bestCtxEval.pairMetrics[tokenIdx - 1].score - 0.5;
+            const rightImproved =
+              tokenIdx < bestCtxEval.pairMetrics.length &&
+              bestCtxEval.pairMetrics[tokenIdx].eligible &&
+              candCtxEval.pairMetrics[tokenIdx].score < bestCtxEval.pairMetrics[tokenIdx].score - 0.5;
+            const replacedAwkwardWithLift = touchedPairs.some(
+              (pIdx) => bestCtxEval.pairMetrics[pIdx].isAwkwardActive && !candCtxEval.pairMetrics[pIdx].isActive
+            );
+            const reason: ContextualSwapReason =
+              slantGain >= 1.2 && !leftImproved && !rightImproved
+                ? 'anomalous-slant-alignment'
+                : replacedAwkwardWithLift
+                  ? 'cleaner-pen-lift'
+                  : leftImproved && rightImproved
+                    ? 'two-sided-seam-improvement'
+                    : 'smoother-join';
+
+            bestLocal = {
+              glyphs: candGlyphs,
+              alt,
+              geom: candGeom,
+              evalRes: candEval,
+              ctxEval: candCtxEval,
+              bounds: candBounds,
+              widthDelta,
+              fitsLeft: candFitsLeft,
+              fitsRight: candFitsRight,
+              reason,
+            };
+          }
+
+          if (bestLocal) {
+            contextualSwaps.push({
+              tokenIndex: tokenIdx,
+              fromGlyphId: bestGlyphs[tokenIdx].id,
+              toGlyphId: bestLocal.alt.id,
+              reason: bestLocal.reason,
+              scoreBefore: Number(bestCtxEval.totalScore.toFixed(3)),
+              scoreAfter: Number(bestLocal.ctxEval.totalScore.toFixed(3)),
+            });
+            bestGlyphs = bestLocal.glyphs;
+            bestPlacedGeom = bestLocal.geom;
+            bestEval = bestLocal.evalRes;
+            bestCtxEval = bestLocal.ctxEval;
+            bestCursorMm = bestLocal.geom.cursorAdvanceMm;
+            bestLeftMm = bestLocal.bounds.leftMm;
+            bestRightMm = bestLocal.bounds.rightMm;
+            bestBottomMm = bestLocal.bounds.bottomMm;
+            bestAppliedBelowU = bestLocal.geom.belowU;
+            bestFitsLeftBound = bestLocal.fitsLeft;
+            bestFitsRightBound = bestLocal.fitsRight;
+            bestGlyphWidthDelta = bestLocal.widthDelta;
+            passChanged = true;
+          }
+        }
+
+        if (!passChanged) break;
+      }
+    }
+  }
+
   const adjustedPairIndices: number[] = [];
   let shiftExtraXHeight = 0;
   for (let i = 1; i < bestShifts.length; i++) {
@@ -1754,6 +2331,7 @@ export function optimizeWordTrajectorySpacing(
     adjustedPairIndices,
     unresolvedConflict: unresolvedPairIndices.length > 0,
     unresolvedPairIndices,
+    contextualSwaps,
   };
 
   if (!bankMap) {

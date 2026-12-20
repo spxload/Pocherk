@@ -618,6 +618,7 @@ export function resolveInterlineLoopsForLines(params: {
         minLeftOffsetMm: effectiveMinLeftForTraj,
         exactTiltDeg: wordTiltDeg,
         lockedChars,
+        disableContextualSwaps: true,
       });
 
       let bestGlyphs = origGlyphs.slice();
@@ -672,6 +673,7 @@ export function resolveInterlineLoopsForLines(params: {
               minLeftOffsetMm: effectiveMinLeftForTraj,
               exactTiltDeg: wordTiltDeg,
               lockedChars,
+              disableContextualSwaps: true,
             });
 
             const candInkLeftMm = Math.min(candIntra.renderedLeftExtentMm, -strikeLeftExtra);

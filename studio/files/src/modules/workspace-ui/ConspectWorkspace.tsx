@@ -43,9 +43,11 @@ import { INK_SHADE_PRESETS } from '../ink-renderer/inkPalette';
 import {
   accumulateWordRenderEvent,
   createEmptyPageRenderBreakdown,
+  createRenderBoundaryAccumulator,
   getBankTrajectoryStats,
   renderComposedPageToCanvas,
   type PageRenderBreakdown,
+  type RenderBoundaryAudit,
 } from '../ink-renderer/sheetRenderer';
 
 const QUICK_SYMBOLS = [
@@ -137,6 +139,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [renderedBreakdown, setRenderedBreakdown] = useState<PageRenderBreakdown | null>(null);
+  const [frameBoundaryAudit, setFrameBoundaryAudit] = useState<RenderBoundaryAudit | null>(null);
   const renderSeqRef = useRef(0);
 
   const lockedChars = useMemo(
@@ -176,11 +179,13 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
     const canvas = canvasRef.current;
     if (!canvas || !currentPage || !bank) {
       setRenderedBreakdown(null);
+      setFrameBoundaryAudit(null);
       return;
     }
     let cancelled = false;
     const buffer = document.createElement('canvas');
     const frameBreakdown = createEmptyPageRenderBreakdown();
+    const boundaryAcc = createRenderBoundaryAccumulator();
     void renderComposedPageToCanvas(buffer, currentPage, bank, paper, {
       pxPerMm: 5.2,
       forPrint: previewForPrint,
@@ -189,6 +194,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
       onWordRendered: (event) => {
         if (cancelled || renderId !== renderSeqRef.current) return;
         accumulateWordRenderEvent(frameBreakdown, event);
+        boundaryAcc.record(currentPage.pageNumber, currentPage.side, event);
       },
     }).then(() => {
       if (cancelled || renderId !== renderSeqRef.current) return;
@@ -196,6 +202,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
       canvas.height = buffer.height;
       canvas.getContext('2d')?.drawImage(buffer, 0, 0);
       setRenderedBreakdown(frameBreakdown);
+      setFrameBoundaryAudit(boundaryAcc.finalize());
     });
     return () => {
       cancelled = true;
@@ -715,7 +722,7 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                   </div>
                 )}
 
-              {bank && composed && composed.diagnostics.length > 0 && (() => {
+              {bank && composed && (composed.diagnostics.length > 0 || frameBoundaryAudit?.hasOverflow) && (() => {
                 const overflowDiags = composed.diagnostics.filter(
                   (d) => d.code === 'indivisible-char-overflow'
                 );
@@ -734,8 +741,16 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                 const loopPages = [...new Set(loopDiags.map((d) => d.pageNumber))].sort(
                   (a, b) => a - b
                 );
+                const hasRenderOverflow = Boolean(frameBoundaryAudit?.hasOverflow);
                 const hasBlockingOverflow =
-                  overflowDiags.length > 0 || outputBoundsDiags.length > 0;
+                  overflowDiags.length > 0 || outputBoundsDiags.length > 0 || hasRenderOverflow;
+                const renderContourLabel =
+                  frameBoundaryAudit?.hasExactContourOverflow &&
+                  frameBoundaryAudit?.hasFallbackEstimatedOverflow
+                    ? 'точный контур и оценка шрифта/PNG'
+                    : frameBoundaryAudit?.hasExactContourOverflow
+                      ? 'точный контур'
+                      : 'оценка шрифта/PNG';
                 return (
                   <div
                     role="status"
@@ -756,6 +771,13 @@ export const ConspectWorkspace: React.FC<ConspectWorkspaceProps> = ({
                       <p data-testid="output-bounds-diagnostic-text" className="font-semibold">
                         Выход за границы вывода ({outputBoundsDiags.length}, стр.{' '}
                         {outputBoundsPages.join(', ')}): {outputBoundsDiags[0].message}.
+                      </p>
+                    )}
+                    {hasRenderOverflow && frameBoundaryAudit && (
+                      <p data-testid="render-boundary-audit-text" className="font-semibold">
+                        Подтверждённый выход при отрисовке ({frameBoundaryAudit.totalViolations}, стр.{' '}
+                        {frameBoundaryAudit.affectedPages.join(', ')}, макс. +
+                        {frameBoundaryAudit.maxOverflowMm.toFixed(2)} мм, {renderContourLabel}).
                       </p>
                     )}
                     {loopDiags.length > 0 && (
