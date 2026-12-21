@@ -22,6 +22,8 @@ import {
 } from './handPhysics';
 
 import { supported } from '../ink-renderer/penMotion.js';
+import type { RoutePlanOverrides } from '../ink-renderer/trajectoryRoute';
+import type { WordQualityDiagnostics } from '../ink-renderer/wordQualityCheck';
 import {
   computeNaturalBelowU,
   optimizeWordTrajectorySpacing,
@@ -98,6 +100,10 @@ export interface PlacedWord {
   trajectoryFreshContextPlanEvals?: number;
   /** True when word spacing was served from cache */
   trajectoryCacheHit?: boolean;
+  /** Optional bounded route overrides from post-word quality repair (№15) */
+  trajectoryRouteOverrides?: RoutePlanOverrides;
+  /** Strictly numeric/typed post-word quality inspection diagnostics (№15) */
+  wordQualityDiagnostics?: WordQualityDiagnostics;
 }
 
 export interface ComposedLine {
@@ -385,6 +391,8 @@ interface MeasuredWordPlan {
   trajectoryContextPlanEvals?: number;
   trajectoryFreshContextPlanEvals?: number;
   trajectoryCacheHit?: boolean;
+  trajectoryRouteOverrides?: RoutePlanOverrides;
+  wordQualityDiagnostics?: WordQualityDiagnostics;
 }
 
 function measureWordWithTrajectorySpacing(params: {
@@ -575,6 +583,8 @@ function measureWordWithTrajectorySpacing(params: {
       ? { trajectoryFreshContextPlanEvals: spacing.freshContextPlanEvals }
       : {}),
     ...(spacing.cacheHit ? { trajectoryCacheHit: true } : {}),
+    ...(spacing.routeOverrides ? { trajectoryRouteOverrides: spacing.routeOverrides } : {}),
+    ...(spacing.qualityDiagnostics ? { wordQualityDiagnostics: spacing.qualityDiagnostics } : {}),
   };
 }
 
@@ -1198,6 +1208,12 @@ export function composeHandwrittenDocument(
             : {}),
           ...(measuredCell.trajectoryUnresolvedConflict
             ? { trajectoryUnresolvedConflict: true }
+            : {}),
+          ...(measuredCell.trajectoryRouteOverrides
+            ? { trajectoryRouteOverrides: measuredCell.trajectoryRouteOverrides }
+            : {}),
+          ...(measuredCell.wordQualityDiagnostics
+            ? { wordQualityDiagnostics: measuredCell.wordQualityDiagnostics }
             : {}),
         });
         prevWordAdvanceEndMm = wordStartXMm + wordW;
@@ -1934,6 +1950,12 @@ export function composeHandwrittenDocument(
               ...(slipMeasured.trajectoryUnresolvedConflict
                 ? { trajectoryUnresolvedConflict: true }
                 : {}),
+              ...(slipMeasured.trajectoryRouteOverrides
+                ? { trajectoryRouteOverrides: slipMeasured.trajectoryRouteOverrides }
+                : {}),
+              ...(slipMeasured.wordQualityDiagnostics
+                ? { wordQualityDiagnostics: slipMeasured.wordQualityDiagnostics }
+                : {}),
             });
             placedWordXMm = postSlipStartXMm;
             measuredLine = postSlipMainMeasured;
@@ -1991,6 +2013,12 @@ export function composeHandwrittenDocument(
             ? { trajectoryFreshContextPlanEvals: measuredLine.trajectoryFreshContextPlanEvals }
             : {}),
           ...(measuredLine.trajectoryCacheHit ? { trajectoryCacheHit: true } : {}),
+          ...(measuredLine.trajectoryRouteOverrides
+            ? { trajectoryRouteOverrides: measuredLine.trajectoryRouteOverrides }
+            : {}),
+          ...(measuredLine.wordQualityDiagnostics
+            ? { wordQualityDiagnostics: measuredLine.wordQualityDiagnostics }
+            : {}),
         });
         prevWordAdvanceEndMm = placedWordXMm + wordWidthMm;
         prevWordInkRightEndMm = Math.max(

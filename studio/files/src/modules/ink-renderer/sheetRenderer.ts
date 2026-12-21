@@ -10,7 +10,8 @@ import {
 } from './symbolStrokeRenderer';
 import { fitLoops } from './loopFit';
 import { measureEnds, penLink, type InkPoint } from './penLinks';
-import { supported, place, plan, ink } from './penMotion.js';
+import { supported, ink } from './penMotion.js';
+import { planTrajectoryRoute, type CanonicalPlacedGlyph } from './trajectoryRoute';
 import {
   computePlacedWordInkBoundsMm,
   placeTrajectoryWord,
@@ -719,7 +720,7 @@ function renderComposedLine(
     const useCodexEngine = options.enableCodexEngine !== false;
     const wordDecision = explainWordRenderDecision(word.text, word.tokens, bank, useCodexEngine);
     const useMotion = wordDecision.useTrajectories;
-    let paths: ReturnType<typeof place>[] = [];
+    let paths: CanonicalPlacedGlyph[] = [];
     const actualTokenBranches: Array<'trajectory' | 'png' | 'procedural-symbol' | 'font'> = [];
     const unit = targetXHeightPx / 40;
     let cursorPx = 0;
@@ -788,7 +789,11 @@ function renderComposedLine(
 
       if (paths.length) {
         invokedInk = true;
-        const route = plan(paths, style.cursiveJoin);
+        const route = planTrajectoryRoute(
+          paths,
+          style.cursiveJoin,
+          word.trajectoryRouteOverrides
+        );
         const inkBoundsMm = computePlacedWordInkBoundsMm(
           paths,
           placedGeom.cursorEndU,
@@ -797,7 +802,7 @@ function renderComposedLine(
           {
             exactTiltDeg: wordTiltDeg,
             scaleMultiplier: 1.0,
-            route: route as NonNullable<Parameters<typeof computePlacedWordInkBoundsMm>[4]>['route'],
+            route,
           }
         );
         renderedInkLeftMm = wordXPx / pxPerMm + inkBoundsMm.leftMm;
@@ -808,7 +813,7 @@ function renderComposedLine(
         if (!ink(ctx, route, unit, style.inkColorHex)) {
           // Bound offscreen memory for unusually long unbroken strings
           for (const path of paths) {
-            ink(ctx, plan([path], 0), unit, style.inkColorHex);
+            ink(ctx, planTrajectoryRoute([path], 0), unit, style.inkColorHex);
           }
         }
       }

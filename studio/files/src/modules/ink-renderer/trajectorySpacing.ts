@@ -1,5 +1,24 @@
 import type { GlyphSample, HandwritingBank, MatchedToken } from '../handwriting-bank/types';
-import { place, plan, supported } from './penMotion.js';
+import { supported } from './penMotion.js';
+import {
+  buildCumulativeArc,
+  canonicalizePenStroke,
+  extractCanonicalEdgeAnchors,
+  placeCanonicalTrajectoryGlyph,
+  planTrajectoryRoute,
+  type CanonicalPlacedGlyph,
+  type CanonicalPlannedLink,
+  type CanonicalPlannedRoute,
+  type CanonicalTrajectoryPoint,
+  type RoutePlanOverrides,
+} from './trajectoryRoute';
+import {
+  cloneRouteOverrides,
+  hasNonEmptyRouteOverrides,
+  inspectRoutedWordQuality,
+  repairWordRouteWithRollback,
+  type WordQualityDiagnostics,
+} from './wordQualityCheck';
 
 export const TRAJECTORY_SHIFT_CANDIDATES = [0, 0.05, 0.1, 0.16] as const;
 
@@ -64,6 +83,8 @@ export interface GlyphDescenderClassification {
   enclosedAreaU2: number;
   /** Minimum ink-edge gap (center distance minus sum of pen radii) across candidate descender cavities */
   minInkGapU: number;
+  /** True when pre-allocation or operation budget aborted a pathological coiled stroke safely */
+  budgetExceeded?: boolean;
 }
 
 export interface ContextualGlyphSwapRecord {
@@ -123,6 +144,10 @@ export interface WordTrajectorySpacingResult {
   freshContextPlanEvals?: number;
   /** True when this call was served directly from spacingCache without running Step 3C */
   cacheHit?: boolean;
+  /** Optional bounded route overrides from Task №15 quality repair (shared identically with renderer/PDF) */
+  routeOverrides?: RoutePlanOverrides;
+  /** Strictly numeric/typed post-word quality inspection diagnostics (never logs document text) */
+  qualityDiagnostics?: WordQualityDiagnostics;
 }
 
 export interface TrajectorySpacingRuntimeStats {
@@ -151,17 +176,10 @@ export function resetTrajectorySpacingRuntimeStats(): void {
   runtimeSpacingStats.freshContextPlanEvals = 0;
 }
 
-type PlacedTrajectoryGlyph = ReturnType<typeof place>;
-type TrajectoryPoint = PlacedTrajectoryGlyph['main'][number];
-interface PlannedLink {
-  pts: TrajectoryPoint[];
-  cost?: number;
-  first?: number;
-  last?: number;
-  eligible?: boolean;
-  sum?: number;
-}
-type PlannedRoute = Omit<ReturnType<typeof plan>, 'links'> & { links: PlannedLink[] };
+type PlacedTrajectoryGlyph = CanonicalPlacedGlyph;
+type TrajectoryPoint = CanonicalTrajectoryPoint;
+type PlannedLink = CanonicalPlannedLink;
+type PlannedRoute = CanonicalPlannedRoute;
 
 interface ContourBBox {
   minX: number;
@@ -703,8 +721,10 @@ export function placeTrajectoryWord(params: {
     const lbMm = (g.leftBearing ?? 0) * effectiveXHeightMm * tokenScale * widthScale;
     const rbMm = (g.rightBearing ?? 0) * effectiveXHeightMm * tokenScale * widthScale;
 
+    const wordPos: 'start' | 'mid' | 'end' | 'single' =
+      glyphs.length === 1 ? 'single' : i === 0 ? 'start' : i === glyphs.length - 1 ? 'end' : 'mid';
     placed.push(
-      place(
+      placeCanonicalTrajectoryGlyph(
         g,
         (cursorMm + lbMm) / unitMm,
         tokenYShiftMm / unitMm,
@@ -713,7 +733,8 @@ export function placeTrajectoryWord(params: {
         tokenExtraTiltRad,
         tokenAlpha,
         aboveU,
-        belowU
+        belowU,
+        wordPos
       )
     );
 
@@ -853,9 +874,10 @@ interface WordPlacementEval {
 function evaluateWordPlacement(
   placed: readonly PlacedTrajectoryGlyph[],
   cursiveJoin: number,
-  shiftsXHeight: readonly number[]
+  shiftsXHeight: readonly number[],
+  routeOverrides?: RoutePlanOverrides
 ): WordPlacementEval {
-  const route = plan(placed, cursiveJoin) as PlannedRoute;
+  const route = planTrajectoryRoute(placed, cursiveJoin, routeOverrides);
   let collisionScore = 0;
   let descenderCollision = 0;
   let loopIntersections = 0;
@@ -1008,6 +1030,10 @@ function cloneResult(
   r: WordTrajectorySpacingResult,
   fromCache = false
 ): WordTrajectorySpacingResult {
+  const clonedOverrides =
+    r.routeOverrides && hasNonEmptyRouteOverrides(r.routeOverrides)
+      ? cloneRouteOverrides(r.routeOverrides)
+      : undefined;
   return {
     ...r,
     shiftsXHeight: r.shiftsXHeight.slice(),
@@ -1018,6 +1044,15 @@ function cloneResult(
     contextualSwaps: r.contextualSwaps ? r.contextualSwaps.map((s) => ({ ...s })) : [],
     freshContextPlanEvals: fromCache ? 0 : (r.freshContextPlanEvals ?? r.contextPlanEvals ?? 0),
     cacheHit: fromCache,
+    ...(clonedOverrides ? { routeOverrides: clonedOverrides } : {}),
+    ...(r.qualityDiagnostics
+      ? {
+          qualityDiagnostics: {
+            ...r.qualityDiagnostics,
+            unresolvedDefectKinds: r.qualityDiagnostics.unresolvedDefectKinds.slice(),
+          },
+        }
+      : {}),
   };
 }
 
@@ -1814,12 +1849,19 @@ function polygonAreaAndPerimeter(poly: readonly SimplePt[]): { area: number; per
   return { area: Math.abs(sum2) * 0.5, perimeter: perim };
 }
 
+const MAX_DESCENDER_STROKE_RAW_POINTS = 600;
+const MAX_DESCENDER_STROKE_ARC_U = 420;
+const MAX_DESCENDER_SEGMENTS = 180;
+const MAX_DESCENDER_PAIR_CHECKS = 4000;
+const MAX_DESCENDER_POLY_EVALS = 180;
+
 /**
  * Classifies a trajectory glyph's descender shape geometrically ('none' | 'open-tail' | 'closed-loop' | 'ambiguous'):
  * - Direction-invariant (identical in forward and reverse stroke order via symmetric arc resampling).
  * - Checks actual enclosed cavity space below baseline (y >= -2) accounting for rendered pen thickness (rP + rQ).
- * - Never merges separate strokes with artificial segments; ignores upper-body ovals (e.g. upper bowl of «д»)
- *   and densely-sampled tiny auxiliary strokes.
+ * - Strictly bounded BEFORE large allocations & O(M^2) pair scans (Review #10 P2):
+ *   pathological densely coiled backtracking strokes return `{ kind: 'ambiguous', reliable: false, budgetExceeded: true }`
+ *   quickly without mutating the glyph.
  */
 export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassification {
   const cached = glyphDescenderCache.get(glyph);
@@ -1841,11 +1883,41 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
   const scaleTo40 = 40 / glyph.refXHeightPx;
 
   let globalMaxY = -Infinity;
+  let budgetExceeded = false;
   const descenderStrokes: SimplePt[][] = [];
 
   for (const rawStroke of glyph.penPaths) {
     if (!rawStroke || rawStroke.length < 2) continue;
+    // Fast pre-allocation guard on raw stroke length & cumulative physical arc
     let strokeMaxY = -Infinity;
+    let strokeArcU = 0;
+    let prevX = (rawStroke[0][0] / 4) * scaleTo40;
+    let prevY = (rawStroke[0][1] / 4 - baseU) * scaleTo40;
+    if (prevY > strokeMaxY) strokeMaxY = prevY;
+    if (prevY > globalMaxY) globalMaxY = prevY;
+
+    const rawTooManyPts = rawStroke.length > MAX_DESCENDER_STROKE_RAW_POINTS;
+    let arcTooLong = false;
+    for (let i = 1; i < rawStroke.length; i++) {
+      const x = (rawStroke[i][0] / 4) * scaleTo40;
+      const y = (rawStroke[i][1] / 4 - baseU) * scaleTo40;
+      if (y > strokeMaxY) strokeMaxY = y;
+      if (y > globalMaxY) globalMaxY = y;
+      strokeArcU += Math.hypot(x - prevX, y - prevY);
+      prevX = x;
+      prevY = y;
+      if (strokeArcU > MAX_DESCENDER_STROKE_ARC_U) {
+        arcTooLong = true;
+      }
+    }
+
+    if (strokeMaxY < 10) continue;
+
+    if (rawTooManyPts || arcTooLong) {
+      budgetExceeded = true;
+      continue;
+    }
+
     const pts: SimplePt[] = new Array(rawStroke.length);
     for (let i = 0; i < rawStroke.length; i++) {
       const x = (rawStroke[i][0] / 4) * scaleTo40;
@@ -1855,16 +1927,12 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
           ? (rawStroke[i][2] / 4) * scaleTo40
           : 1.5;
       pts[i] = { x, y, r };
-      if (y > strokeMaxY) strokeMaxY = y;
-      if (y > globalMaxY) globalMaxY = y;
     }
-    if (strokeMaxY >= 10) {
-      descenderStrokes.push(pts);
-    }
+    descenderStrokes.push(pts);
   }
 
   const descenderDepthU = Number.isFinite(globalMaxY) ? Math.max(0, globalMaxY) : 0;
-  if (descenderDepthU < 10 || descenderStrokes.length === 0) {
+  if (descenderDepthU < 10) {
     const res: GlyphDescenderClassification = {
       kind: 'none',
       reliable: true,
@@ -1876,17 +1944,38 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
     return res;
   }
 
+  if (descenderStrokes.length === 0 && budgetExceeded) {
+    const res: GlyphDescenderClassification = {
+      kind: 'ambiguous',
+      reliable: false,
+      descenderDepthU: Number(descenderDepthU.toFixed(2)),
+      enclosedAreaU2: 0,
+      minInkGapU: Infinity,
+      budgetExceeded: true,
+    };
+    glyphDescenderCache.set(glyph, res);
+    return res;
+  }
+
   let hasConfidentClosedLoop = false;
   let hasAmbiguousClosure = false;
   let bestEnclosedAreaU2 = 0;
   let bestMinInkGapU = Infinity;
+  let totalPairChecks = 0;
+  let totalPolyEvals = 0;
 
   for (const strokePts of descenderStrokes) {
+    if (budgetExceeded) break;
     const resampled = resampleSingleStrokeForMeasurement(strokePts, DESCENDER_RESAMPLE_ARC_U);
     const m = resampled.length;
     if (m < 4) continue;
 
     const segCount = m - 1;
+    if (segCount > MAX_DESCENDER_SEGMENTS) {
+      budgetExceeded = true;
+      break;
+    }
+
     const cumArc = new Float64Array(m);
     for (let i = 1; i < m; i++) {
       cumArc[i] =
@@ -1910,7 +1999,8 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
       segMaxR[i] = Math.max(a.r ?? 1.5, b.r ?? 1.5);
     }
 
-    for (let i = 0; i < segCount - 2; i++) {
+    let stopStroke = false;
+    for (let i = 0; i < segCount - 2 && !stopStroke; i++) {
       for (let j = i + 2; j < segCount; j++) {
         // Require meaningful physical arc span along the stroke (>= 18u) so sharp corners never false-trigger
         const arcSpan = (cumArc[j] + cumArc[j + 1]) * 0.5 - (cumArc[i] + cumArc[i + 1]) * 0.5;
@@ -1925,6 +2015,13 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
           segMaxY[j] + pad < segMinY[i]
         ) {
           continue;
+        }
+
+        totalPairChecks++;
+        if (totalPairChecks > MAX_DESCENDER_PAIR_CHECKS) {
+          budgetExceeded = true;
+          stopStroke = true;
+          break;
         }
 
         const a0 = resampled[i];
@@ -1944,6 +2041,13 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
           if (resampled[k].y > subMaxY) subMaxY = resampled[k].y;
         }
         if (subMaxY < 12) continue;
+
+        totalPolyEvals++;
+        if (totalPolyEvals > MAX_DESCENDER_POLY_EVALS) {
+          budgetExceeded = true;
+          stopStroke = true;
+          break;
+        }
 
         // Build closed candidate sub-loop polygon P -> resampled[i+1..j] -> Q -> P
         const pClose: SimplePt = {
@@ -1970,9 +2074,6 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
         if (descAreaU2 < 22) continue;
 
         // Direction-invariant neck-pinch check:
-        // A monotonically widening open V-hook (e.g. down-and-right exit tail) is widest at (pClose, qClose)
-        // and narrower everywhere inside; a genuine loop (or near-closed loop) bulges strictly wider inside
-        // than its closing neck `dist`.
         const midX = (pClose.x + qClose.x) * 0.5;
         const midY = (pClose.y + qClose.y) * 0.5;
         let farX = midX;
@@ -2012,6 +2113,10 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
 
         if (inkGap <= 0.75 && descAreaU2 >= 55 && cavityWidthU >= 2.2) {
           hasConfidentClosedLoop = true;
+          if (totalPairChecks > 500) {
+            stopStroke = true;
+            break;
+          }
         } else if (
           (inkGap <= 4.5 && descAreaU2 >= 55 && cavityWidthU >= 2.2) ||
           (inkGap <= 0.75 && descAreaU2 >= 22)
@@ -2024,7 +2129,10 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
 
   let kind: GlyphDescenderClass;
   let reliable: boolean;
-  if (hasConfidentClosedLoop) {
+  if (budgetExceeded) {
+    kind = 'ambiguous';
+    reliable = false;
+  } else if (hasConfidentClosedLoop) {
     kind = 'closed-loop';
     reliable = true;
   } else if (hasAmbiguousClosure) {
@@ -2041,6 +2149,7 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
     descenderDepthU: Number(descenderDepthU.toFixed(2)),
     enclosedAreaU2: Number(bestEnclosedAreaU2.toFixed(2)),
     minInkGapU: Number.isFinite(bestMinInkGapU) ? Number(bestMinInkGapU.toFixed(2)) : Infinity,
+    ...(budgetExceeded ? { budgetExceeded: true } : {}),
   };
   glyphDescenderCache.set(glyph, out);
   return out;
@@ -2075,47 +2184,21 @@ interface GlyphGeometricProfile {
 
 const glyphGeomProfileCache = new WeakMap<GlyphSample, GlyphGeometricProfile>();
 
-function extractEdgeAnchorsForSide(
-  mainPts: readonly SimplePt[],
+/**
+ * Synced 1:1 with `extractCanonicalEdgeAnchors` in `trajectoryRoute.ts` (Task №11):
+ * density-invariant physical arc-length anchor extraction shared by cheap pre-scoring and routing.
+ */
+export function extractEdgeAnchorsForSide(
+  mainPts: readonly CanonicalTrajectoryPoint[],
+  cumArc: Float64Array,
   side: 0 | 1
 ): GeomEdgeAnchor[] {
-  const sign = side === 1 ? 1 : -1;
-  let edge = -Infinity;
-  for (const p of mainPts) {
-    if (p.y >= -40 && p.y < 4) {
-      edge = Math.max(edge, p.x * sign);
-    }
-  }
-  if (!Number.isFinite(edge)) return [];
-
-  const slots = new Map<number, { idx: number; score: number }>();
-  for (let i = 0; i < mainPts.length; i++) {
-    const p = mainPts[i];
-    const offset = edge - sign * p.x;
-    if (p.y < -42 || p.y > 5 || offset > 9) continue;
-    const key = Math.floor((5 - p.y) / 12);
-    const score =
-      offset +
-      Math.min(6, Math.min(i, mainPts.length - 1 - i) * 0.19) +
-      Math.abs(p.y + (side === 1 ? 6 : 14)) * 0.057;
-    const cur = slots.get(key);
-    if (!cur || cur.score > score) {
-      slots.set(key, { idx: i, score });
-    }
-  }
-
-  const anchors: GeomEdgeAnchor[] = [];
-  for (const { idx, score } of slots.values()) {
-    const pt = mainPts[idx];
-    anchors.push({
-      x: pt.x,
-      y: pt.y,
-      tanRad: measureLocalStrokeTangentRad(mainPts, idx, side === 1),
-      edgeScore: score,
-    });
-  }
-  anchors.sort((a, b) => a.edgeScore - b.edgeScore);
-  return anchors;
+  return extractCanonicalEdgeAnchors(mainPts, cumArc, side).map((ea) => ({
+    x: ea.x,
+    y: ea.y,
+    tanRad: ea.tanRad,
+    edgeScore: ea.score,
+  }));
 }
 
 function getGlyphGeometricProfile(glyph: GlyphSample): GlyphGeometricProfile {
@@ -2128,7 +2211,7 @@ function getGlyphGeometricProfile(glyph: GlyphSample): GlyphGeometricProfile {
   const rb = glyph.rightBearing ?? 0;
   const advanceU = glyph.width * scaleTo40 + (lb + rb) * 40;
 
-  let mainPts: SimplePt[] = [];
+  let mainPts: CanonicalTrajectoryPoint[] = [];
   let mainArcLen = -1;
   let minX = Infinity;
   let maxX = -Infinity;
@@ -2139,18 +2222,25 @@ function getGlyphGeometricProfile(glyph: GlyphSample): GlyphGeometricProfile {
   const strokes = glyph.penPaths ?? [];
   for (const raw of strokes) {
     if (!raw || raw.length === 0) continue;
-    const pts: SimplePt[] = new Array(raw.length);
-    let strokeArc = 0;
+    const pts: CanonicalTrajectoryPoint[] = new Array(raw.length);
     for (let i = 0; i < raw.length; i++) {
-      const x = (raw[i][0] / 4) * scaleTo40 + lb * 40;
-      const y = (raw[i][1] / 4 - baseU) * scaleTo40;
-      pts[i] = { x, y };
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
+      pts[i] = {
+        x: (raw[i][0] / 4) * scaleTo40 + lb * 40,
+        y: (raw[i][1] / 4 - baseU) * scaleTo40,
+        r: (raw[i][2] / 4) * scaleTo40,
+        a: raw[i][3],
+      };
+    }
+    const canon = canonicalizePenStroke(pts);
+    let strokeArc = 0;
+    for (let i = 0; i < canon.length; i++) {
+      const p = canon[i];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
       if (i > 0) {
-        const seg = Math.hypot(x - pts[i - 1].x, y - pts[i - 1].y);
+        const seg = Math.hypot(p.x - canon[i - 1].x, p.y - canon[i - 1].y);
         strokeArc += seg;
         totalArcLen += seg;
       }
@@ -2158,7 +2248,7 @@ function getGlyphGeometricProfile(glyph: GlyphSample): GlyphGeometricProfile {
     // Select main stroke by physical arc length (never raw point count, so densely-sampled tiny strokes never hijack!)
     if (strokeArc > mainArcLen) {
       mainArcLen = strokeArc;
-      mainPts = pts;
+      mainPts = canon;
     }
   }
 
@@ -2172,9 +2262,10 @@ function getGlyphGeometricProfile(glyph: GlyphSample): GlyphGeometricProfile {
   const descenderDepthU = Math.max(0, maxY);
   const ascenderHeightU = Math.max(0, -minY - 40);
   const descender = classifyGlyphDescender(glyph);
+  const mainCumArc = buildCumulativeArc(mainPts);
 
-  const leftAnchors = extractEdgeAnchorsForSide(mainPts, 0);
-  const rightAnchors = extractEdgeAnchorsForSide(mainPts, 1);
+  const leftAnchors = extractEdgeAnchorsForSide(mainPts, mainCumArc, 0);
+  const rightAnchors = extractEdgeAnchorsForSide(mainPts, mainCumArc, 1);
   const slant = estimateGlyphBodySlant(glyph);
 
   // Purely geometric tie key (invariant to glyph.id and array order)
@@ -2687,7 +2778,7 @@ export function optimizeWordTrajectorySpacing(
       tokenPlans,
       belowU: explicitBelowU,
     });
-    const route = plan(geom.placed, 0) as PlannedRoute;
+    const route = planTrajectoryRoute(geom.placed, 0);
     const bounds = computePlacedWordInkBoundsMm(
       geom.placed,
       geom.cursorEndU,
@@ -3406,8 +3497,10 @@ export function optimizeWordTrajectorySpacing(
             bestCtxEval.pairMetrics[pIdx].isAwkwardActive &&
             !candCtxEval.pairMetrics[pIdx].isActive
         );
+        const totalSeamGain = bestCtxEval.seamTotal - candCtxEval.seamTotal;
         const reason: ContextualSwapReason =
-          comparableSlantGain >= 1.2 && !leftImproved && !rightImproved
+          comparableSlantGain >= 1.2 &&
+          ((!leftImproved && !rightImproved) || comparableSlantGain > Math.max(2.0, totalSeamGain * 1.5))
             ? 'anomalous-slant-alignment'
             : replacedAwkwardWithLift
               ? 'cleaner-pen-lift'
@@ -3573,6 +3666,197 @@ export function optimizeWordTrajectorySpacing(
     }
   }
 
+  // 3D. Task №15: Post-selection word quality inspection & bounded repair with strict rollback.
+  // Leaves already-clean words untouched. Shares the single MAX_CONTEXT_EVALS_PER_WORD (= 12) budget.
+  let bestRouteOverrides: RoutePlanOverrides | undefined;
+  let qualityDiagnostics: WordQualityDiagnostics | undefined;
+
+  if (n >= 2 && bank.style.cursiveJoin > 0.05) {
+    let curGeom = placeTrajectoryWord({
+      glyphs: bestGlyphs,
+      shiftsXHeight: bestShifts,
+      xHeightMm,
+      widthScale,
+      letterSpacing,
+      lineStepMm,
+      wordScale,
+      tokenPlans,
+      belowU: bestAppliedBelowU,
+    });
+    const openTailFlagsFor = (gs: readonly GlyphSample[]) =>
+      gs.map((g) => {
+        const d = classifyGlyphDescender(g);
+        return d.reliable && d.kind === 'open-tail';
+      });
+
+    const routeRepair = repairWordRouteWithRollback({
+      placed: curGeom.placed,
+      initialRoute: bestEval.route,
+      cursiveJoin: bank.style.cursiveJoin,
+      openTailFlags: openTailFlagsFor(bestGlyphs),
+      validateBounds: (candRoute) => {
+        const b = computePlacedWordInkBoundsMm(
+          curGeom.placed,
+          curGeom.cursorEndU,
+          curGeom.effectiveXHeightMm,
+          maxTiltDeg,
+          { exactTiltDeg, scaleMultiplier, route: candRoute }
+        );
+        const okL = !bestFitsLeftBound || !Number.isFinite(leftBoundMm) || b.leftMm >= leftBoundMm - 1e-6;
+        const okR = !bestFitsRightBound || !Number.isFinite(rightBoundMm) || b.rightMm <= rightBoundMm + 1e-6;
+        return okL && okR;
+      },
+    });
+
+    let curInspection = routeRepair.inspectionAfter;
+    let rolledBackAttempts = routeRepair.rolledBackAttempts;
+    let formRepairEvals = 0;
+
+    if (routeRepair.repaired && routeRepair.overrides) {
+      bestRouteOverrides = routeRepair.overrides;
+      bestEval = evaluateWordPlacement(
+        curGeom.placed,
+        bank.style.cursiveJoin,
+        bestShifts,
+        bestRouteOverrides
+      );
+      const updatedBounds = computePlacedWordInkBoundsMm(
+        curGeom.placed,
+        curGeom.cursorEndU,
+        curGeom.effectiveXHeightMm,
+        maxTiltDeg,
+        { exactTiltDeg, scaleMultiplier, route: bestEval.route }
+      );
+      bestLeftMm = updatedBounds.leftMm;
+      bestRightMm = updatedBounds.rightMm;
+      bestBottomMm = updatedBounds.bottomMm;
+    }
+
+    // Step 3D.2: ONLY if defects remain AND unlocked alternatives exist within the shared 12-eval cap
+    if (
+      !curInspection.clean &&
+      !disableContextualSwaps &&
+      contextPlanEvals < MAX_CONTEXT_EVALS_PER_WORD
+    ) {
+      const defectiveTokens = new Set<number>();
+      for (const d of curInspection.defects) {
+        defectiveTokens.add(d.pairIndex);
+        defectiveTokens.add(d.pairIndex + 1);
+      }
+      const bestShiftSum = bestShifts.reduce((a, b) => a + b, 0);
+
+      for (const tokenIdx of [...defectiveTokens].sort((a, b) => a - b)) {
+        if (curInspection.clean || contextPlanEvals >= MAX_CONTEXT_EVALS_PER_WORD) break;
+        const tok = tokens[tokenIdx];
+        if (!tok || tok.kind !== 'char' || lockedChars?.has(tok.text)) continue;
+
+        const alts = getCompatibleTrajectoryAlternatives(
+          bank,
+          tok,
+          bestGlyphs[tokenIdx],
+          lockedChars,
+          3
+        );
+        for (const alt of alts) {
+          if (curInspection.clean || contextPlanEvals >= MAX_CONTEXT_EVALS_PER_WORD) break;
+
+          const candGlyphs = bestGlyphs.slice();
+          candGlyphs[tokenIdx] = alt;
+          const candSumWidth = candGlyphs.reduce((acc, g) => acc + glyphAdvanceXHeight(g), 0);
+          const widthDelta = candSumWidth - baseSumWidth;
+          if (Math.max(0, widthDelta) + bestShiftSum > budget + 1e-9) continue;
+
+          contextPlanEvals++;
+          formRepairEvals++;
+
+          const candBelowU =
+            typeof explicitBelowU === 'number' &&
+            Number.isFinite(explicitBelowU) &&
+            explicitBelowU > 0
+              ? Math.max(explicitBelowU, computeNaturalBelowU(candGlyphs, tokenPlans))
+              : undefined;
+
+          const candGeom = placeTrajectoryWord({
+            glyphs: candGlyphs,
+            shiftsXHeight: bestShifts,
+            xHeightMm,
+            widthScale,
+            letterSpacing,
+            lineStepMm,
+            wordScale,
+            tokenPlans,
+            belowU: candBelowU,
+          });
+          const candEval = evaluateWordPlacement(
+            candGeom.placed,
+            bank.style.cursiveJoin,
+            bestShifts
+          );
+          const candBounds = computePlacedWordInkBoundsMm(
+            candGeom.placed,
+            candGeom.cursorEndU,
+            candGeom.effectiveXHeightMm,
+            maxTiltDeg,
+            { exactTiltDeg, scaleMultiplier, route: candEval.route }
+          );
+          const candFitsLeft =
+            !Number.isFinite(leftBoundMm) || candBounds.leftMm >= leftBoundMm - 1e-6;
+          const candFitsRight =
+            !Number.isFinite(rightBoundMm) || candBounds.rightMm <= rightBoundMm + 1e-6;
+
+          const candInsp = inspectRoutedWordQuality({
+            placed: candGeom.placed,
+            route: candEval.route,
+            cursiveJoin: bank.style.cursiveJoin,
+            openTailFlags: openTailFlagsFor(candGlyphs),
+          });
+
+          const safeBounds =
+            (!bestFitsLeftBound || candFitsLeft) && (!bestFitsRightBound || candFitsRight);
+          const safeConflicts =
+            !createsOrWorsensBoundaryConflict(bestEval, candEval, tokenIdx) &&
+            candEval.loopIntersections <= bestEval.loopIntersections &&
+            candEval.descenderCollision <= bestEval.descenderCollision + 0.01 &&
+            candEval.collisionScore <= bestEval.collisionScore + 0.01;
+          const strictQualityGain =
+            candInsp.invadedCounterCount <= curInspection.invadedCounterCount &&
+            candInsp.totalSeverity < curInspection.totalSeverity - 0.5 &&
+            candInsp.defects.length <= curInspection.defects.length;
+
+          if (safeBounds && safeConflicts && strictQualityGain) {
+            bestGlyphs = candGlyphs;
+            curGeom = candGeom;
+            bestEval = candEval;
+            bestRouteOverrides = undefined;
+            bestCursorMm = candGeom.cursorAdvanceMm;
+            bestLeftMm = candBounds.leftMm;
+            bestRightMm = candBounds.rightMm;
+            bestBottomMm = candBounds.bottomMm;
+            bestAppliedBelowU = candGeom.belowU;
+            bestFitsLeftBound = candFitsLeft;
+            bestFitsRightBound = candFitsRight;
+            bestGlyphWidthDelta = widthDelta;
+            curInspection = candInsp;
+          } else {
+            rolledBackAttempts++;
+          }
+        }
+      }
+    }
+
+    qualityDiagnostics = {
+      defectCountBefore: routeRepair.inspectionBefore.defects.length,
+      defectCountAfter: curInspection.defects.length,
+      repaired: curInspection.totalSeverity < routeRepair.inspectionBefore.totalSeverity - 0.1,
+      rolledBackAttempts,
+      routeRetryCount: routeRepair.routeRetryCount,
+      formRepairEvals,
+      unresolvedDefectKinds: curInspection.defects.map((d) => d.kind),
+      intentionalLiftCount: curInspection.intentionalLiftPairs.length,
+      connectedPairCount: curInspection.connectedPairs.length,
+    };
+  }
+
   runtimeSpacingStats.freshContextPlanEvals += contextPlanEvals;
 
   const adjustedPairIndices: number[] = [];
@@ -3630,6 +3914,10 @@ export function optimizeWordTrajectorySpacing(
     contextPlanEvals,
     freshContextPlanEvals: contextPlanEvals,
     cacheHit: false,
+    ...(bestRouteOverrides && hasNonEmptyRouteOverrides(bestRouteOverrides)
+      ? { routeOverrides: bestRouteOverrides }
+      : {}),
+    ...(qualityDiagnostics ? { qualityDiagnostics } : {}),
   };
 
   if (!bankMap) {

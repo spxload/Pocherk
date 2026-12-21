@@ -1,6 +1,7 @@
 import type { GlyphSample, HandwritingBank, MatchedToken } from '../handwriting-bank/types';
 import type { ComposedLine, PlacedWord } from '../layout-engine/pageComposer';
-import { plan, supported } from './penMotion.js';
+import { supported } from './penMotion.js';
+import { planTrajectoryRoute, type RoutePlanOverrides } from './trajectoryRoute';
 import {
   computeNaturalBelowU,
   getCompatibleTrajectoryAlternatives,
@@ -108,6 +109,7 @@ export function buildWordWorldGeometryMm(params: {
   overrideGlyphs?: readonly GlyphSample[];
   overrideShifts?: readonly number[];
   overrideBelowU?: number;
+  overrideRouteOverrides?: RoutePlanOverrides;
 }): WorldWordGeometryMm {
   const {
     word,
@@ -119,6 +121,7 @@ export function buildWordWorldGeometryMm(params: {
     overrideGlyphs,
     overrideShifts,
     overrideBelowU,
+    overrideRouteOverrides,
   } = params;
 
   const effectiveLineStepMm = line.lineStepMm ?? lineStepMm;
@@ -183,7 +186,13 @@ export function buildWordWorldGeometryMm(params: {
     belowU,
   });
 
-  const route = plan(geom.placed, bank.style.cursiveJoin);
+  const effectiveOverrides =
+    overrideRouteOverrides !== undefined
+      ? overrideRouteOverrides
+      : overrideGlyphs
+        ? undefined
+        : word.trajectoryRouteOverrides;
+  const route = planTrajectoryRoute(geom.placed, bank.style.cursiveJoin, effectiveOverrides);
   const thetaRad = (wordTiltDeg * Math.PI) / 180;
   const cosT = Math.cos(thetaRad);
   const sinT = Math.sin(thetaRad);
@@ -631,6 +640,8 @@ export function resolveInterlineLoopsForLines(params: {
       let bestLeftMm = word.inkLeftExtentMm ?? -strikeLeftExtra;
       let bestRightMm = word.inkRightExtentMm ?? word.widthMm + strikeRightExtra;
       let bestUnresolvedIntra = Boolean(word.trajectoryUnresolvedConflict);
+      let bestRouteOverrides = word.trajectoryRouteOverrides;
+      let bestQualityDiagnostics = word.wordQualityDiagnostics;
       let evalCount = 0;
 
       for (let round = 0; round < 2 && !bestResolved && evalCount < MAX_INTERLINE_ALT_EVALS; round++) {
@@ -711,12 +722,20 @@ export function resolveInterlineLoopsForLines(params: {
               overrideGlyphs: candIntra.resolvedGlyphs,
               overrideShifts: candIntra.shiftsXHeight,
               overrideBelowU: candFinalBelowU,
+              overrideRouteOverrides: candIntra.routeOverrides,
             });
 
             // Never introduce or worsen a collision upward into already-processed upper lines!
             const candUpperTargets = collectUpperTargets(lineIdx, candWorld);
             const candUpwardOverlap = measureWordOverlapAgainstTargets(candWorld, candUpperTargets);
             if (candUpwardOverlap > origUpwardOverlap + 0.02) {
+              continue;
+            }
+
+            // Never accept an interline swap that introduces a new severe word-level defect
+            const origDefectCount = origIntraline.qualityDiagnostics?.defectCountAfter ?? 0;
+            const candDefectCount = candIntra.qualityDiagnostics?.defectCountAfter ?? 0;
+            if (candDefectCount > origDefectCount) {
               continue;
             }
 
@@ -744,6 +763,8 @@ export function resolveInterlineLoopsForLines(params: {
               bestLeftMm = candInkLeftMm;
               bestRightMm = candInkRightMm;
               bestUnresolvedIntra = candIntra.unresolvedConflict;
+              bestRouteOverrides = candIntra.routeOverrides;
+              bestQualityDiagnostics = candIntra.qualityDiagnostics;
               roundImproved = true;
               if (bestResolved) break;
             }
@@ -757,6 +778,8 @@ export function resolveInterlineLoopsForLines(params: {
       word.tokens = word.tokens.map((t, i) => ({ ...t, glyph: bestGlyphs[i] }));
       word.trajectoryPairShifts = bestShifts;
       word.trajectoryBelowU = bestBelowU;
+      word.trajectoryRouteOverrides = bestRouteOverrides;
+      word.wordQualityDiagnostics = bestQualityDiagnostics;
       word.widthMm = bestAdvanceMm;
       word.inkLeftExtentMm = bestLeftMm;
       word.inkRightExtentMm = bestRightMm;
