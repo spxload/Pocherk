@@ -14,6 +14,10 @@ export interface CanonicalTrajectoryPoint {
 export interface CanonicalEdgeAnchor {
   /** Nearest vertex index on placed `main` (kept for compatibility) */
   i: number;
+  /** Exact canonical segment index in `0 .. main.length - 2` (№18) */
+  segIdx: number;
+  /** Exact local linear parameter `t` in `[0, 1]` along segment `[main[segIdx], main[segIdx + 1]]` (№18) */
+  segT: number;
   /** Physical arc-length position along `main` (in refXHeight=40 units) */
   arcPos: number;
   /** Exact anchor coordinates & pen sample in placed word space (refXHeight=40 units) */
@@ -98,6 +102,8 @@ export interface CanonicalPlannedRoute {
   runs: CanonicalTrajectoryPoint[][];
   links: CanonicalPlannedLink[];
   text: string;
+  /** Number of actual candidate curves evaluated per adjacent boundary pair (strictly <= 36, №19) */
+  evaluatedCandidatesByPair?: number[];
 }
 
 export interface RoutePlanOverrides {
@@ -155,16 +161,20 @@ export function computeStrokeArcLength(pts: readonly { x: number; y: number }[])
 export function buildCumulativeArc(pts: readonly { x: number; y: number }[]): Float64Array {
   const cum = new Float64Array(pts.length);
   for (let i = 1; i < pts.length; i++) {
-    cum[i] = cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    const dx = pts[i].x - pts[i - 1].x;
+    const dy = pts[i].y - pts[i - 1].y;
+    cum[i] = cum[i - 1] + Math.sqrt(dx * dx + dy * dy);
   }
   return cum;
 }
 
 /**
- * Canonicalizes a single stroke without mutating source data (№11):
+ * Canonicalizes a single stroke in strict O(n) time without mutating source data (№11 + №19):
  * 1) Removes consecutive duplicate samples ONLY when ALL 4 channels (x, y, r, a) match.
- * 2) Collapses strictly redundant intermediate points on a straight segment ONLY when coordinates,
- *    radius, and opacity are simultaneously linear in the SAME monotonic parameter t in [0, 1].
+ *    (Distinct pressure/opacity values at coinciding (x, y) coordinates are preserved!)
+ * 2) Collapses strictly redundant intermediate points on a straight segment in a single O(n) streaming
+ *    cone/slope-interval pass ONLY when coordinates, radius, and opacity are simultaneously linear
+ *    in the SAME monotonic parameter t in [0, 1].
  * Preserves sharp corners, curved arcs, pressure/opacity local extrema, loops, and retraces.
  */
 export function canonicalizePenStroke(
@@ -191,53 +201,98 @@ export function canonicalizePenStroke(
 
   if (dedup.length <= 2) return dedup;
 
-  // Step 2: greedy exact 1-parameter (x, y, r, a) linear run collapse
+  // Step 2: O(n) streaming cone + slope-interval intersection for exact 4-channel (x, y, r, a) linearity.
+  // Guarantees every skipped intermediate point j in (anchorIdx, endIdx) lies within COLLINEAR_EPS_{XY,R,A}
+  // of the linear interpolation between anchor and end without ever rescanning prefixes.
   const out: CanonicalTrajectoryPoint[] = [dedup[0]];
   let anchorIdx = 0;
 
   while (anchorIdx < dedup.length - 1) {
     const a = dedup[anchorIdx];
+    const b1 = dedup[anchorIdx + 1];
+    const d1x = b1.x - a.x;
+    const d1y = b1.y - a.y;
+    const s1 = Math.hypot(d1x, d1y);
+
+    // Coinciding (x, y) with distinct (r, a): keep verbatim so pressure/opacity changes are NEVER lost
+    if (s1 <= 1e-6) {
+      out.push(b1);
+      anchorIdx = anchorIdx + 1;
+      continue;
+    }
+
     let bestEnd = anchorIdx + 1;
+    // Reference unit ray from anchor through first point (used to unwrap relative angles & monotonicity)
+    const refAng = Math.atan2(d1y, d1x);
+    const refUx = d1x / s1;
+    const refUy = d1y / s1;
+
+    // Feasible angular cone [minRelAng, maxRelAng] relative to refAng, plus feasible linear slope intervals
+    // for dr/ds and da/ds that satisfy ALL intermediate points j in (anchorIdx, endIdx) simultaneously.
+    const halfCone1 = s1 > COLLINEAR_EPS_XY ? Math.asin(Math.min(1, COLLINEAR_EPS_XY / s1)) : Math.PI;
+    let minRelAng = -halfCone1;
+    let maxRelAng = halfCone1;
+    let minDr = (b1.r - a.r - COLLINEAR_EPS_R) / s1;
+    let maxDr = (b1.r - a.r + COLLINEAR_EPS_R) / s1;
+    let minDa = (b1.a - a.a - COLLINEAR_EPS_A) / s1;
+    let maxDa = (b1.a - a.a + COLLINEAR_EPS_A) / s1;
+    let prevProj = s1;
 
     for (let endIdx = anchorIdx + 2; endIdx < dedup.length; endIdx++) {
       const c = dedup[endIdx];
       const dx = c.x - a.x;
       const dy = c.y - a.y;
-      const segLenSq = dx * dx + dy * dy;
-      if (segLenSq <= 1e-10) {
+      const sc = Math.hypot(dx, dy);
+      if (sc <= 1e-6) {
         // Closed return to anchor point (loop / zero-length retrace) — NEVER collapse!
         break;
       }
 
-      let allLinear = true;
-      let prevT = 0;
-      for (let j = anchorIdx + 1; j < endIdx; j++) {
-        const b = dedup[j];
-        const t = ((b.x - a.x) * dx + (b.y - a.y) * dy) / segLenSq;
-        if (t < prevT - 1e-6 || t < -1e-6 || t > 1 + 1e-6) {
-          allLinear = false;
-          break;
-        }
-        const tc = clip(t, 0, 1);
-        const ex = Math.abs(b.x - (a.x + tc * dx));
-        const ey = Math.abs(b.y - (a.y + tc * dy));
-        const er = Math.abs(b.r - (a.r + tc * (c.r - a.r)));
-        const ea = Math.abs(b.a - (a.a + tc * (c.a - a.a)));
-        if (
-          ex > COLLINEAR_EPS_XY ||
-          ey > COLLINEAR_EPS_XY ||
-          er > COLLINEAR_EPS_R ||
-          ea > COLLINEAR_EPS_A
-        ) {
-          allLinear = false;
-          break;
-        }
-        prevT = tc;
+      // Must advance strictly forward along the initial ray (prevents backtracking / zero-delta pressure steps)
+      const proj = dx * refUx + dy * refUy;
+      if (proj <= prevProj + 1e-6) {
+        break;
       }
 
-      if (allLinear) {
-        bestEnd = endIdx;
-      } else {
+      // Compute signed angle relative to refAng in (-PI, PI]
+      let relAng = Math.atan2(dy, dx) - refAng;
+      if (relAng > Math.PI) relAng -= 2 * Math.PI;
+      else if (relAng < -Math.PI) relAng += 2 * Math.PI;
+
+      // Check whether endpoint c itself lies inside the cone & slope intervals of all prior intermediates
+      const dr = (c.r - a.r) / sc;
+      const da = (c.a - a.a) / sc;
+      const validEndpoint =
+        relAng >= minRelAng - 1e-9 &&
+        relAng <= maxRelAng + 1e-9 &&
+        dr >= minDr - 1e-9 &&
+        dr <= maxDr + 1e-9 &&
+        da >= minDa - 1e-9 &&
+        da <= maxDa + 1e-9;
+
+      if (!validEndpoint) {
+        break;
+      }
+
+      // Tighten cone & slope intervals to include c as an intermediate for subsequent points
+      const halfConeC = sc > COLLINEAR_EPS_XY ? Math.asin(Math.min(1, COLLINEAR_EPS_XY / sc)) : Math.PI;
+      const nextMinAng = Math.max(minRelAng, relAng - halfConeC);
+      const nextMaxAng = Math.min(maxRelAng, relAng + halfConeC);
+      const nextMinDr = Math.max(minDr, (c.r - a.r - COLLINEAR_EPS_R) / sc);
+      const nextMaxDr = Math.min(maxDr, (c.r - a.r + COLLINEAR_EPS_R) / sc);
+      const nextMinDa = Math.max(minDa, (c.a - a.a - COLLINEAR_EPS_A) / sc);
+      const nextMaxDa = Math.min(maxDa, (c.a - a.a + COLLINEAR_EPS_A) / sc);
+
+      bestEnd = endIdx;
+      prevProj = proj;
+      minRelAng = nextMinAng;
+      maxRelAng = nextMaxAng;
+      minDr = nextMinDr;
+      maxDr = nextMaxDr;
+      minDa = nextMinDa;
+      maxDa = nextMaxDa;
+
+      if (minRelAng > maxRelAng || minDr > maxDr || minDa > maxDa) {
         break;
       }
     }
@@ -336,27 +391,46 @@ export function measureDirectedAnchorTangentRad(
   return Math.atan2(dy, dx);
 }
 
+interface LeftoverStubBinding {
+  hasStub: boolean;
+  /** Exact canonical segment index `0 .. main.length - 2` where the inner bend sits (№18) */
+  bendSegIdx: number;
+  /** Exact local linear parameter `t` in `[0, 1]` on `bendSegIdx` (№18) */
+  bendSegT: number;
+  /** True if the stub is at the end (`totalArc`), false if at the start (`0`) */
+  atEnd: boolean;
+  innerArc: number;
+  stubLenU: number;
+}
+
 /**
  * Detects whether the very start or very end of `main` is a short outward leftover connector stub
- * (length <= 10u, mostly horizontal/shallow tail protruding past the body with a distinct bend >= 28 deg
- * into the body, NOT a tall vertical letter stem like 'л', 'х', 'н', 'у', 'щ').
- * Returns the inner bend arc position so natural anchor selection can cleanly trim the stray stub
- * without leaving a second protruding tail. Leaves uncertain or structural strokes untouched.
+ * (length <= 10u, mostly horizontal/shallow tail protruding past the body with a distinct bend >= 50 deg
+ * off a tall vertical stem, NOT a structural letter stroke like 'л', 'х', 'н', 'у', 'щ').
+ * Binds the inner bend to exact `(bendSegIdx, bendSegT, atEnd)` so non-uniform scaling preserves
+ * exact arc & coordinate placement (№18).
  */
 function detectLeftoverEndpointStub(
   main: readonly CanonicalTrajectoryPoint[],
   cumArc: Float64Array,
   side: 0 | 1
-): { hasStub: boolean; innerArc: number; stubLenU: number } {
+): LeftoverStubBinding {
+  const none: LeftoverStubBinding = {
+    hasStub: false,
+    bendSegIdx: 0,
+    bendSegT: 0,
+    atEnd: true,
+    innerArc: 0,
+    stubLenU: 0,
+  };
   const n = main.length;
-  if (n < 3) return { hasStub: false, innerArc: 0, stubLenU: 0 };
+  if (n < 3) return none;
   const total = cumArc[n - 1];
-  if (total < 24) return { hasStub: false, innerArc: 0, stubLenU: 0 };
+  if (total < 24) return none;
 
   const sign = side === 1 ? 1 : -1;
   // Check both stroke endpoints (since stroke traversal order can be forward or reversed)
   for (const atEnd of [true, false]) {
-    const endArc = atEnd ? total : 0;
     const endPt = atEnd ? main[n - 1] : main[0];
     if (endPt.y < -40 || endPt.y > 4) continue;
 
@@ -406,17 +480,52 @@ function detectLeftoverEndpointStub(
       const bodyIsVerticalStem =
         Math.abs(bDy) >= 5.5 && Math.abs(bDx) <= Math.abs(bDy) * 0.85;
       if (turnDeg >= 50 && bodyIsVerticalStem) {
+        const segIdx = Math.min(bendIdx, n - 2);
+        const segT = bendIdx > n - 2 ? 1 : 0;
         return {
           hasStub: true,
+          bendSegIdx: segIdx,
+          bendSegT: segT,
+          atEnd,
           innerArc: cumArc[bendIdx],
           stubLenU: stubArc,
         };
       }
     }
-    void endArc;
   }
 
-  return { hasStub: false, innerArc: 0, stubLenU: 0 };
+  return none;
+}
+
+/** Evaluates exact placed (x, y, r, a, arcPos) from a canonical (segIdx, segT) binding (№18). */
+function evaluateSegmentParamOnPlaced(
+  main: readonly CanonicalTrajectoryPoint[],
+  cumArc: Float64Array,
+  segIdx: number,
+  segT: number
+): { pt: CanonicalTrajectoryPoint; arcPos: number; nearestIdx: number } {
+  const n = main.length;
+  if (n === 0) {
+    return { pt: { x: 0, y: 0, r: 1.5, a: 235 }, arcPos: 0, nearestIdx: 0 };
+  }
+  if (n === 1) {
+    return { pt: { ...main[0] }, arcPos: 0, nearestIdx: 0 };
+  }
+  const idx = clip(segIdx, 0, n - 2);
+  const t = clip(segT, 0, 1);
+  const a = main[idx];
+  const b = main[idx + 1];
+  const segArc = cumArc[idx + 1] - cumArc[idx];
+  return {
+    pt: {
+      x: a.x + (b.x - a.x) * t,
+      y: a.y + (b.y - a.y) * t,
+      r: a.r + (b.r - a.r) * t,
+      a: a.a + (b.a - a.a) * t,
+    },
+    arcPos: cumArc[idx] + segArc * t,
+    nearestIdx: t < 0.5 ? idx : idx + 1,
+  };
 }
 
 /**
@@ -431,7 +540,7 @@ export function extractCanonicalEdgeAnchors(
   main: readonly CanonicalTrajectoryPoint[],
   cumArc: Float64Array,
   side: 0 | 1,
-  precomputedStubInfo?: { hasStub: boolean; innerArcRatio: number; stubLenRatio: number }
+  precomputedStubInfo?: LeftoverStubBinding
 ): CanonicalEdgeAnchor[] {
   const n = main.length;
   if (n === 0) return [];
@@ -467,6 +576,8 @@ export function extractCanonicalEdgeAnchors(
 
   interface RawSlot {
     i: number;
+    segIdx: number;
+    segT: number;
     arcPos: number;
     x: number;
     y: number;
@@ -485,6 +596,8 @@ export function extractCanonicalEdgeAnchors(
     a: number,
     arcPos: number,
     nearestIdx: number,
+    segIdx: number,
+    segT: number,
     trimsLeftoverStub = false,
     stubLenU = 0
   ) => {
@@ -510,6 +623,8 @@ export function extractCanonicalEdgeAnchors(
     if (better) {
       slots.set(key, {
         i: nearestIdx,
+        segIdx,
+        segT,
         arcPos,
         x,
         y,
@@ -522,10 +637,13 @@ export function extractCanonicalEdgeAnchors(
     }
   };
 
-  // Step 2: single linear O(N) pass over canonical vertices & segment interior points (zero binary search!)
+  // Step 2: single linear O(N) pass over canonical vertices & segment interior points (exact segIdx + segT)
+  const maxSegIdx = Math.max(0, n - 2);
   for (let i = 0; i < n; i++) {
     const p = main[i];
-    consider(p.x, p.y, p.r, p.a, cumArc[i], i, false, 0);
+    const vSegIdx = i < n - 1 ? i : maxSegIdx;
+    const vSegT = i < n - 1 ? 0 : n > 1 ? 1 : 0;
+    consider(p.x, p.y, p.r, p.a, cumArc[i], i, vSegIdx, vSegT, false, 0);
     if (i + 1 < n) {
       const q = main[i + 1];
       const segLen = cumArc[i + 1] - cumArc[i];
@@ -550,6 +668,8 @@ export function extractCanonicalEdgeAnchors(
               p.a + da * t,
               baseArc + segLen * t,
               t < 0.5 ? i : i + 1,
+              i,
+              t,
               false,
               0
             );
@@ -559,21 +679,28 @@ export function extractCanonicalEdgeAnchors(
     }
   }
 
-  // Step 3: register clean inner bend if a genuine short leftover connector stub was detected
-  const stubInfo = precomputedStubInfo
-    ? {
-        hasStub: precomputedStubInfo.hasStub,
-        innerArc: precomputedStubInfo.innerArcRatio * totalArc,
-        stubLenU: precomputedStubInfo.stubLenRatio * totalArc,
-      }
-    : detectLeftoverEndpointStub(main, cumArc, side);
-
-  if (stubInfo.hasStub) {
-    const { pt, nearestIdx } = samplePolylineAtArc(main, cumArc, stubInfo.innerArc);
-    consider(pt.x, pt.y, pt.r, pt.a, stubInfo.innerArc, nearestIdx, true, stubInfo.stubLenU);
+  // Step 3: register clean inner bend via exact (bendSegIdx, bendSegT) binding (№18)
+  const stubInfo = precomputedStubInfo ?? detectLeftoverEndpointStub(main, cumArc, side);
+  if (stubInfo.hasStub && n >= 2) {
+    const bound = evaluateSegmentParamOnPlaced(main, cumArc, stubInfo.bendSegIdx, stubInfo.bendSegT);
+    const actualStubLen = stubInfo.atEnd ? Math.max(0, totalArc - bound.arcPos) : bound.arcPos;
+    if (actualStubLen > 0.5 && actualStubLen <= LEFTOVER_STUB_MAX_ARC_U + 0.5) {
+      consider(
+        bound.pt.x,
+        bound.pt.y,
+        bound.pt.r,
+        bound.pt.a,
+        bound.arcPos,
+        bound.nearestIdx,
+        clip(stubInfo.bendSegIdx, 0, maxSegIdx),
+        clip(stubInfo.bendSegT, 0, 1),
+        true,
+        actualStubLen
+      );
+    }
   }
 
-  // Step 4: compute directed tangent ONCE per winning slot (<= 4 slots total!)
+  // Step 4: compute directed tangent ONCE per winning slot (<= 5 slots total!)
   const out: CanonicalEdgeAnchor[] = [];
   for (const [key, s] of slots.entries()) {
     const tanRad = measureDirectedAnchorTangentRad(main, cumArc, s.arcPos, side);
@@ -682,9 +809,9 @@ interface CanonicalGlyphModel {
   /** Whether normalized main has any point above x-height (y < -40) or below baseline (y > 0) */
   normMainHasAscender: boolean;
   normMainHasDescender: boolean;
-  /** Precomputed leftover stub descriptors (arc ratios on main) */
-  leftStub: { hasStub: boolean; innerArcRatio: number; stubLenRatio: number };
-  rightStub: { hasStub: boolean; innerArcRatio: number; stubLenRatio: number };
+  /** Precomputed leftover stub descriptors bound to exact canonical (segIdx, segT) (№18) */
+  leftStub: LeftoverStubBinding;
+  rightStub: LeftoverStubBinding;
   normMainTotalArc: number;
   scaleTo40: number;
   letters: number;
@@ -743,8 +870,22 @@ function buildCanonicalGlyphModel(g: GlyphSample): CanonicalGlyphModel {
     }))
   );
   const normBodyCounters = letters ? extractEnclosedBodyCounters(normPaths) : [];
-  let leftStub = { hasStub: false, innerArcRatio: 0, stubLenRatio: 0 };
-  let rightStub = { hasStub: false, innerArcRatio: 0, stubLenRatio: 0 };
+  let leftStub: LeftoverStubBinding = {
+    hasStub: false,
+    bendSegIdx: 0,
+    bendSegT: 0,
+    atEnd: false,
+    innerArc: 0,
+    stubLenU: 0,
+  };
+  let rightStub: LeftoverStubBinding = {
+    hasStub: false,
+    bendSegIdx: 0,
+    bendSegT: 0,
+    atEnd: true,
+    innerArc: 0,
+    stubLenU: 0,
+  };
   let normMainTotalArc = 0;
   let normMainCumArc: Float64Array = new Float64Array(0);
   let normMainHasAscender = false;
@@ -762,22 +903,8 @@ function buildCanonicalGlyphModel(g: GlyphSample): CanonicalGlyphModel {
     }
     if (letters) {
       if (nm.length >= 3 && normMainTotalArc > 1e-6) {
-        const ls = detectLeftoverEndpointStub(nm, normMainCumArc, 0);
-        const rs = detectLeftoverEndpointStub(nm, normMainCumArc, 1);
-        if (ls.hasStub) {
-          leftStub = {
-            hasStub: true,
-            innerArcRatio: ls.innerArc / normMainTotalArc,
-            stubLenRatio: ls.stubLenU / normMainTotalArc,
-          };
-        }
-        if (rs.hasStub) {
-          rightStub = {
-            hasStub: true,
-            innerArcRatio: rs.innerArc / normMainTotalArc,
-            stubLenRatio: rs.stubLenU / normMainTotalArc,
-          };
-        }
+        leftStub = detectLeftoverEndpointStub(nm, normMainCumArc, 0);
+        rightStub = detectLeftoverEndpointStub(nm, normMainCumArc, 1);
       }
       normEdges[0] = extractCanonicalEdgeAnchors(nm, normMainCumArc, 0, leftStub);
       normEdges[1] = extractCanonicalEdgeAnchors(nm, normMainCumArc, 1, rightStub);
@@ -807,7 +934,8 @@ function buildCanonicalGlyphModel(g: GlyphSample): CanonicalGlyphModel {
 /**
  * Places a canonicalized trajectory glyph into word-local refXHeight=40 coordinates.
  * Applies exact vertical compression (`above`, `below`), scale, rotation, and opacity,
- * using physical arc length for main-stroke selection, anchors, and body counter extraction.
+ * binding every edge anchor, leftover stub trim point, body counter, and directed tangent
+ * to the ACTUAL transformed canonical stroke segments (`segIdx`, `segT`, №18).
  * Never mutates `g.penPaths`, dimensions, or identifiers.
  */
 export function placeCanonicalTrajectoryGlyph(
@@ -869,10 +997,14 @@ export function placeCanonicalTrajectoryGlyph(
       };
       if (i > 0) {
         if (cum) {
-          accArc += Math.hypot(px - prevX, qy - prevY);
+          const ddx = px - prevX;
+          const ddy = qy - prevY;
+          accArc += Math.sqrt(ddx * ddx + ddy * ddy);
           cum[i] = accArc;
         } else if (!isMain) {
-          accArc += Math.hypot(px - prevX, qy - prevY);
+          const ddx = px - prevX;
+          const ddy = qy - prevY;
+          accArc += Math.sqrt(ddx * ddx + ddy * ddy);
         }
       }
       prevX = px;
@@ -904,38 +1036,47 @@ export function placeCanonicalTrajectoryGlyph(
   const main = paths[0] ?? [];
   const edges: [CanonicalEdgeAnchor[], CanonicalEdgeAnchor[]] = [[], []];
   if (m.letters && main.length > 0) {
-    // Fast affine transform of cached canonical edge anchors whenever main is uncompressed
-    // by above/below, has small tilt, and near-unit aspect ratio; falls back to full extraction otherwise.
-    const canTransformCachedAnchors =
+    // Fast exact (segIdx, segT) re-evaluation when Y-band mapping is unchanged (uncompressed, small tilt,
+    // ry ~ 1, and moderate sx). Computes exact transformed arcPos, (x, y, r, a), stub length, and
+    // directed tangent directly from the transformed `main` segment (ZERO global arc-ratio approximation, №18).
+    // Falls back to full `extractCanonicalEdgeAnchors` whenever Y-compression, non-unit ry, or larger angle applies.
+    const canReuseExactParamAnchors =
       mainUncompressed &&
-      Math.abs(angle) <= 0.06 &&
-      Math.abs(rx - 1) <= 0.16 &&
-      Math.abs(ry - 1) <= 0.16 &&
+      Math.abs(angle) <= 0.02 &&
+      Math.abs(ry - 1) <= 1e-4 &&
+      Math.abs(rx - 1) <= 0.25 &&
       m.normMainTotalArc > 1e-6;
-    if (canTransformCachedAnchors) {
-      const arcScale = mainTotalArc / m.normMainTotalArc;
+    if (canReuseExactParamAnchors) {
       for (let side = 0 as 0 | 1; side <= 1; side = (side + 1) as 0 | 1) {
         const srcE = m.normEdges[side];
+        const stubBind = side === 0 ? m.leftStub : m.rightStub;
         const outE: CanonicalEdgeAnchor[] = new Array(srcE.length);
         for (let k = 0; k < srcE.length; k++) {
           const ea = srcE[k];
-          const u = ea.x * rx;
-          const v = ea.y * ry;
-          const tx = Math.cos(ea.tanRad) * rx;
-          const ty = Math.sin(ea.tanRad) * ry;
-          const rtx = cs * tx - sn * ty;
-          const rty = sn * tx + cs * ty;
+          const bound = evaluateSegmentParamOnPlaced(main, mainCumArc, ea.segIdx, ea.segT);
+          // Under uniform scale + rotation (Euclidean similarity), directed tangent rotates by exact `angle`;
+          // under non-uniform scale (rx !== ry), recompute exact directed tangent on transformed `main`!
+          const tanRad = isUniformScale
+            ? ea.tanRad + angle
+            : measureDirectedAnchorTangentRad(main, mainCumArc, bound.arcPos, side);
+          const stubLenU = ea.trimsLeftoverStub
+            ? stubBind.atEnd
+              ? Math.max(0, mainTotalArc - bound.arcPos)
+              : bound.arcPos
+            : 0;
           outE[k] = {
-            i: ea.i,
-            arcPos: ea.arcPos * arcScale,
-            x: x + cs * u - sn * v,
-            y: y + sn * u + cs * v,
-            r: ea.r * ry,
-            a: ea.a * alpha,
-            tanRad: Math.atan2(rty, rtx),
+            i: bound.nearestIdx,
+            segIdx: ea.segIdx,
+            segT: ea.segT,
+            arcPos: bound.arcPos,
+            x: bound.pt.x,
+            y: bound.pt.y,
+            r: bound.pt.r,
+            a: bound.pt.a,
+            tanRad,
             score: ea.score,
             trimsLeftoverStub: ea.trimsLeftoverStub,
-            stubLenU: ea.stubLenU * arcScale,
+            stubLenU,
             anchorKey: ea.anchorKey,
           };
         }
@@ -947,7 +1088,8 @@ export function placeCanonicalTrajectoryGlyph(
     }
   }
 
-  // Transform precomputed x-height body counters in O(1)
+  // Transform precomputed x-height body counters using the EXACT same point transform
+  // (including ascender/descender vertical compression top/bottom and exact shoelace area, №18)
   const srcCounters = m.normBodyCounters;
   const bodyCounters: EnclosedBodyCounter[] = new Array(srcCounters.length);
   for (let ci = 0; ci < srcCounters.length; ci++) {
@@ -961,7 +1103,8 @@ export function placeCanonicalTrajectoryGlyph(
     for (let pi = 0; pi < polySrc.length; pi++) {
       const pt = polySrc[pi];
       const u = pt.x * rx;
-      const v = pt.y * ry;
+      const pyRaw = pt.y * invNorm;
+      const v = sy * (pyRaw > 0 ? pyRaw * bottom : pyRaw < -40 ? -40 + (pyRaw + 40) * top : pyRaw);
       const px = x + cs * u - sn * v;
       const py = y + sn * u + cs * v;
       if (px < minX) minX = px;
@@ -970,13 +1113,19 @@ export function placeCanonicalTrajectoryGlyph(
       if (py > maxY) maxY = py;
       polygon[pi] = { x: px, y: py };
     }
+    let area2 = 0;
+    for (let pi = 0; pi < polygon.length; pi++) {
+      const aPt = polygon[pi];
+      const bPt = polygon[(pi + 1) % polygon.length];
+      area2 += aPt.x * bPt.y - bPt.x * aPt.y;
+    }
     bodyCounters[ci] = {
       minX,
       maxX,
       minY,
       maxY,
       polygon,
-      areaU2: c.areaU2 * rx * ry,
+      areaU2: Math.abs(area2) * 0.5,
     };
   }
 
@@ -1201,25 +1350,10 @@ function buildCanonicalBoundary(placed: CanonicalPlacedGlyph, side: 1 | -1): Flo
   return arr;
 }
 
-function pointToSegmentDist(
-  px: number,
-  py: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number
-): number {
-  const dx = bx - ax;
-  const dy = by - ay;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq <= 1e-12) return Math.hypot(px - ax, py - ay);
-  const t = clip(((px - ax) * dx + (py - ay) * dy) / lenSq, 0, 1);
-  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
-}
-
-// Reusable zero-allocation scratch buffers for candidate Bezier curve evaluation
+// Reusable zero-allocation scratch buffers for candidate Bezier curve evaluation & collision checks
 let scratchCurveX = new Float64Array(128);
 let scratchCurveY = new Float64Array(128);
+let scratchCurveArc = new Float64Array(128);
 
 function ensureScratchCapacity(size: number): void {
   if (size <= scratchCurveX.length) return;
@@ -1227,6 +1361,268 @@ function ensureScratchCapacity(size: number): void {
   while (cap < size) cap *= 2;
   scratchCurveX = new Float64Array(cap);
   scratchCurveY = new Float64Array(cap);
+  scratchCurveArc = new Float64Array(cap);
+}
+
+/**
+ * Shared thickness-aware stroke-collision detector used identically by BOTH candidate evaluation
+ * (`trajectoryRoute.ts`) and post-word quality inspection (`wordQualityCheck.ts`) (№16).
+ *
+ * Rules:
+ * - On the glyph's `main` stroke (`sIdx === 0`), excludes ONLY the physical arc-length interval
+ *   `[anchorArc - anchorExcludeArcU, anchorArc + anchorExcludeArcU]` around the link's own
+ *   attachment by splitting any segment that crosses the interval boundary. Far portions of the
+ *   same long segment remain checked!
+ * - ALL non-main auxiliary contours (`sIdx > 0`: dots, crossbars, breves, secondary strokes) are
+ *   always checked completely with ZERO exclusion.
+ * - Uses exact interpolated local stroke radius `lerp(a.r, b.r, t)` at the closest point `t in [0,1]`.
+ * - Checks interior curve samples strictly at physical arc distance `>= endMargin` from both curve
+ *   ends (`endMargin = min(curveEndMarginU, curveTotalArc * 0.25)`), invariant to point density.
+ */
+function subSegmentCollidesCurve(
+  ax: number,
+  ay: number,
+  ar: number,
+  bx: number,
+  by: number,
+  br: number,
+  xs: ArrayLike<number>,
+  ys: ArrayLike<number>,
+  rs: ArrayLike<number> | number,
+  isConstR: boolean,
+  constR: number,
+  iStart: number,
+  iEnd: number,
+  cMinX: number,
+  cMaxX: number,
+  cMinY: number,
+  cMaxY: number,
+  maxCurveR: number,
+  clearanceAllowanceU: number
+): boolean {
+  const segMaxR = ar > br ? ar : br;
+  const broadPad = maxCurveR + segMaxR + 0.2;
+  const minX = ax < bx ? ax : bx;
+  const maxX = ax > bx ? ax : bx;
+  if (maxX + broadPad < cMinX || minX - broadPad > cMaxX) return false;
+  const minY = ay < by ? ay : by;
+  const maxY = ay > by ? ay : by;
+  if (maxY + broadPad < cMinY || minY - broadPad > cMaxY) return false;
+
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  const invLenSq = lenSq > 1e-12 ? 1 / lenSq : 0;
+  const dr = br - ar;
+
+  for (let idx = iStart; idx <= iEnd; idx++) {
+    const px = xs[idx];
+    const pr = isConstR ? constR : (rs as ArrayLike<number>)[idx];
+    const pad = pr + segMaxR + 0.2;
+    if (px + pad < minX || px - pad > maxX) continue;
+    const py = ys[idx];
+    if (py + pad < minY || py - pad > maxY) continue;
+    let t = invLenSq > 0 ? ((px - ax) * dx + (py - ay) * dy) * invLenSq : 0;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const rx = px - (ax + dx * t);
+    const ry = py - (ay + dy * t);
+    const thresh = pr + ar + dr * t - clearanceAllowanceU;
+    if (thresh > 0 && rx * rx + ry * ry < thresh * thresh) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function glyphSegmentsCollideCurve(
+  g: CanonicalPlacedGlyph,
+  anchorArc: number,
+  anchorExcludeArcU: number,
+  xs: ArrayLike<number>,
+  ys: ArrayLike<number>,
+  rs: ArrayLike<number> | number,
+  isConstR: boolean,
+  constR: number,
+  iStart: number,
+  iEnd: number,
+  cMinX: number,
+  cMaxX: number,
+  cMinY: number,
+  cMaxY: number,
+  maxCurveR: number,
+  clearanceAllowanceU: number
+): boolean {
+  const paths = g.paths;
+  const cumArc = g.mainCumArc;
+  const exclLo = anchorArc - anchorExcludeArcU;
+  const exclHi = anchorArc + anchorExcludeArcU;
+
+  for (let sIdx = 0; sIdx < paths.length; sIdx++) {
+    const stroke = paths[sIdx];
+    const len = stroke.length;
+    if (len < 2) continue;
+    const isMain = sIdx === 0;
+
+    for (let k = 0; k < len - 1; k++) {
+      const s0 = stroke[k];
+      const s1 = stroke[k + 1];
+
+      // Fast broad-phase AABB cull BEFORE arc-interval splitting (skips ~95% of segments in 4 ops)
+      const segMaxR = s0.r > s1.r ? s0.r : s1.r;
+      const broadPad = maxCurveR + segMaxR + 0.2;
+      const minX = s0.x < s1.x ? s0.x : s1.x;
+      const maxX = s0.x > s1.x ? s0.x : s1.x;
+      if (maxX + broadPad < cMinX || minX - broadPad > cMaxX) continue;
+      const minY = s0.y < s1.y ? s0.y : s1.y;
+      const maxY = s0.y > s1.y ? s0.y : s1.y;
+      if (maxY + broadPad < cMinY || minY - broadPad > cMaxY) continue;
+
+      if (!isMain) {
+        if (
+          subSegmentCollidesCurve(
+            s0.x, s0.y, s0.r, s1.x, s1.y, s1.r,
+            xs, ys, rs, isConstR, constR, iStart, iEnd, cMinX, cMaxX, cMinY, cMaxY, maxCurveR, clearanceAllowanceU
+          )
+        ) return true;
+        continue;
+      }
+
+      const sArc0 = cumArc[k];
+      const sArc1 = cumArc[k + 1];
+      const segArcLen = sArc1 - sArc0;
+
+      if (segArcLen <= 1e-9) {
+        if (sArc0 >= exclLo && sArc0 <= exclHi) continue;
+        if (
+          subSegmentCollidesCurve(
+            s0.x, s0.y, s0.r, s1.x, s1.y, s1.r,
+            xs, ys, rs, isConstR, constR, iStart, iEnd, cMinX, cMaxX, cMinY, cMaxY, maxCurveR, clearanceAllowanceU
+          )
+        ) return true;
+        continue;
+      }
+
+      if (sArc0 >= exclLo - 1e-9 && sArc1 <= exclHi + 1e-9) continue;
+
+      if (sArc1 <= exclLo + 1e-9 || sArc0 >= exclHi - 1e-9) {
+        if (
+          subSegmentCollidesCurve(
+            s0.x, s0.y, s0.r, s1.x, s1.y, s1.r,
+            xs, ys, rs, isConstR, constR, iStart, iEnd, cMinX, cMaxX, cMinY, cMaxY, maxCurveR, clearanceAllowanceU
+          )
+        ) return true;
+        continue;
+      }
+
+      if (sArc0 < exclLo - 1e-9) {
+        const tHi = clip((exclLo - sArc0) / segArcLen, 0, 1);
+        if (tHi > 1e-9) {
+          const bx = s0.x + (s1.x - s0.x) * tHi;
+          const by = s0.y + (s1.y - s0.y) * tHi;
+          const br = s0.r + (s1.r - s0.r) * tHi;
+          if (
+            subSegmentCollidesCurve(
+              s0.x, s0.y, s0.r, bx, by, br,
+              xs, ys, rs, isConstR, constR, iStart, iEnd, cMinX, cMaxX, cMinY, cMaxY, maxCurveR, clearanceAllowanceU
+            )
+          ) return true;
+        }
+      }
+      if (sArc1 > exclHi + 1e-9) {
+        const tLo = clip((exclHi - sArc0) / segArcLen, 0, 1);
+        if (1 - tLo > 1e-9) {
+          const ax = s0.x + (s1.x - s0.x) * tLo;
+          const ay = s0.y + (s1.y - s0.y) * tLo;
+          const ar = s0.r + (s1.r - s0.r) * tLo;
+          if (
+            subSegmentCollidesCurve(
+              ax, ay, ar, s1.x, s1.y, s1.r,
+              xs, ys, rs, isConstR, constR, iStart, iEnd, cMinX, cMaxX, cMinY, cMaxY, maxCurveR, clearanceAllowanceU
+            )
+          ) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export function checkCurveStrokeCollision(params: {
+  xs: ArrayLike<number>;
+  ys: ArrayLike<number>;
+  rs: ArrayLike<number> | number;
+  m: number;
+  l: CanonicalPlacedGlyph;
+  r: CanonicalPlacedGlyph;
+  leftAnchorArc: number;
+  rightAnchorArc: number;
+  curveEndMarginU?: number;
+  anchorExcludeArcU?: number;
+  clearanceAllowanceU?: number;
+}): boolean {
+  const {
+    xs,
+    ys,
+    rs,
+    m,
+    l,
+    r,
+    leftAnchorArc,
+    rightAnchorArc,
+    curveEndMarginU = 1.5,
+    anchorExcludeArcU = 6.0,
+    clearanceAllowanceU = 0.55,
+  } = params;
+  if (m < 3) return false;
+
+  ensureScratchCapacity(m);
+  const cArc = scratchCurveArc;
+  cArc[0] = 0;
+  for (let i = 1; i < m; i++) {
+    const ddx = xs[i] - xs[i - 1];
+    const ddy = ys[i] - ys[i - 1];
+    cArc[i] = cArc[i - 1] + Math.sqrt(ddx * ddx + ddy * ddy);
+  }
+  const totalCurveArc = cArc[m - 1];
+  if (totalCurveArc <= 1e-6) return false;
+
+  const endMargin = Math.min(curveEndMarginU, totalCurveArc * 0.25);
+  let iStart = 1;
+  while (iStart < m - 1 && cArc[iStart] < endMargin - 1e-9) iStart++;
+  let iEnd = m - 2;
+  while (iEnd > iStart && totalCurveArc - cArc[iEnd] < endMargin - 1e-9) iEnd--;
+  if (iStart > iEnd) return false;
+
+  const isConstR = typeof rs === 'number';
+  const constR = isConstR ? rs : 0;
+
+  let cMinX = Infinity;
+  let cMaxX = -Infinity;
+  let cMinY = Infinity;
+  let cMaxY = -Infinity;
+  let maxCurveR = 0;
+  for (let idx = iStart; idx <= iEnd; idx++) {
+    const px = xs[idx];
+    const py = ys[idx];
+    const pr = isConstR ? constR : rs[idx];
+    if (px < cMinX) cMinX = px;
+    if (px > cMaxX) cMaxX = px;
+    if (py < cMinY) cMinY = py;
+    if (py > cMaxY) cMaxY = py;
+    if (pr > maxCurveR) maxCurveR = pr;
+  }
+
+  return (
+    glyphSegmentsCollideCurve(
+      l, leftAnchorArc, anchorExcludeArcU,
+      xs, ys, rs, isConstR, constR, iStart, iEnd, cMinX, cMaxX, cMinY, cMaxY, maxCurveR, clearanceAllowanceU
+    ) ||
+    glyphSegmentsCollideCurve(
+      r, rightAnchorArc, anchorExcludeArcU,
+      xs, ys, rs, isConstR, constR, iStart, iEnd, cMinX, cMaxX, cMinY, cMaxY, maxCurveR, clearanceAllowanceU
+    )
+  );
 }
 
 /**
@@ -1292,75 +1688,16 @@ function curveArraysViolateStrokeOrCounterSafety(
   eb: CanonicalEdgeAnchor
 ): boolean {
   if (curveArraysViolateCounterOrDescenderSafety(xs, ys, m, l, r)) return true;
-  if (m < 3) return false;
-  const iStart = Math.max(1, Math.floor(m * 0.14));
-  const iEnd = Math.min(m - 2, Math.ceil(m * 0.86));
-  if (iStart > iEnd) return false;
-
-  // Compute tight AABB of the checked curve interior once (O(m))
-  let cMinX = Infinity;
-  let cMaxX = -Infinity;
-  let cMinY = Infinity;
-  let cMaxY = -Infinity;
-  for (let idx = iStart; idx <= iEnd; idx++) {
-    const px = xs[idx];
-    const py = ys[idx];
-    if (px < cMinX) cMinX = px;
-    if (px > cMaxX) cMaxX = px;
-    if (py < cMinY) cMinY = py;
-    if (py > cMaxY) cMaxY = py;
-  }
-  const broadPad = rAvg + 4.5;
-  cMinX -= broadPad;
-  cMaxX += broadPad;
-  cMinY -= broadPad;
-  cMaxY += broadPad;
-
-  // Check ONLY stroke segments whose AABB overlaps the curve interior AABB (cuts 320 -> ~4 segments!)
-  const checkGlyphSegments = (g: CanonicalPlacedGlyph, anchorArc: number): boolean => {
-    const paths = g.paths;
-    const cumArc = g.mainCumArc;
-    for (let sIdx = 0; sIdx < paths.length; sIdx++) {
-      const stroke = paths[sIdx];
-      const len = stroke.length;
-      if (len < 2) continue;
-      const isMain = sIdx === 0;
-      for (let k = 0; k < len - 1; k++) {
-        if (isMain) {
-          const segMidArc = (cumArc[k] + cumArc[k + 1]) * 0.5;
-          if (Math.abs(segMidArc - anchorArc) < 6.0) continue;
-        }
-        const s0 = stroke[k];
-        const s1 = stroke[k + 1];
-        const minX = s0.x < s1.x ? s0.x : s1.x;
-        const maxX = s0.x > s1.x ? s0.x : s1.x;
-        if (maxX < cMinX || minX > cMaxX) continue;
-        const minY = s0.y < s1.y ? s0.y : s1.y;
-        const maxY = s0.y > s1.y ? s0.y : s1.y;
-        if (maxY < cMinY || minY > cMaxY) continue;
-
-        const maxR = s0.r > s1.r ? s0.r : s1.r;
-        const pad = rAvg + maxR + 0.2;
-        const hitThresh = rAvg + (s0.r + s1.r) * 0.5 - 0.55;
-        const sx0 = s0.x;
-        const sy0 = s0.y;
-        const sx1 = s1.x;
-        const sy1 = s1.y;
-        for (let idx = iStart; idx <= iEnd; idx++) {
-          const px = xs[idx];
-          if (px + pad < minX || px - pad > maxX) continue;
-          const py = ys[idx];
-          if (py + pad < minY || py - pad > maxY) continue;
-          if (pointToSegmentDist(px, py, sx0, sy0, sx1, sy1) < hitThresh) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  };
-
-  return checkGlyphSegments(l, ea.arcPos) || checkGlyphSegments(r, eb.arcPos);
+  return checkCurveStrokeCollision({
+    xs,
+    ys,
+    rs: rAvg,
+    m,
+    l,
+    r,
+    leftAnchorArc: ea.arcPos,
+    rightAnchorArc: eb.arcPos,
+  });
 }
 
 interface CandidateEvalResult {
@@ -1491,11 +1828,8 @@ function evaluateCubicBezierCandidate(params: {
 
   const rAvg = (p0.r + p3.r) * 0.5;
   const m = n + 1;
-  // Enforce body counter & open-tail descender safety on ALL curves, plus full thickness-aware
-  // stroke collision safety on adaptive curves (№13); Step 3D repairs any residual baseline collision
-  if (isAdaptive) {
-    if (curveArraysViolateStrokeOrCounterSafety(xs, ys, m, rAvg, l, r, ea, eb)) return null;
-  } else if (curveArraysViolateCounterOrDescenderSafety(xs, ys, m, l, r)) {
+  // Shared thickness-aware stroke & counter safety check on BOTH baseline and adaptive curves (№16)
+  if (curveArraysViolateStrokeOrCounterSafety(xs, ys, m, rAvg, l, r, ea, eb)) {
     return null;
   }
 
@@ -1540,7 +1874,7 @@ function buildLinkOptions(
   strength: number,
   excludedKeys?: ReadonlySet<string>,
   forceLift = false
-): CanonicalPlannedLink[] {
+): { choices: CanonicalPlannedLink[]; evaluatedCount: number } {
   const liftChoice: CanonicalPlannedLink = {
     cost: 18 * strength,
     pts: [],
@@ -1557,10 +1891,10 @@ function buildLinkOptions(
   };
   const choices: CanonicalPlannedLink[] = [liftChoice];
   if (!strength || !l.letters || l.letters !== r.letters || !/^\p{Ll}/u.test(r.txt)) {
-    return choices;
+    return { choices, evaluatedCount: 0 };
   }
   liftChoice.eligible = true;
-  if (forceLift) return choices;
+  if (forceLift) return { choices, evaluatedCount: 0 };
 
   const L = buildCanonicalBoundary(l, 1);
   const R = buildCanonicalBoundary(r, -1);
@@ -1568,6 +1902,7 @@ function buildLinkOptions(
   let evaluatedCount = 0;
 
   for (const ea of l.edges[1]) {
+    if (evaluatedCount >= MAX_CHEAP_LINK_CANDIDATES_PER_PAIR) break;
     for (const eb of r.edges[0]) {
       if (evaluatedCount >= MAX_CHEAP_LINK_CANDIDATES_PER_PAIR) break;
       const a: CanonicalTrajectoryPoint = { x: ea.x, y: ea.y, r: ea.r, a: ea.a };
@@ -1593,6 +1928,7 @@ function buildLinkOptions(
           [0.12, 0],
         ] as const
       ).entries()) {
+        if (evaluatedCount >= MAX_CHEAP_LINK_CANDIDATES_PER_PAIR) break;
         const candKey = `${ea.anchorKey}|${eb.anchorKey}|base${fIdx}`;
         if (excludedKeys?.has(candKey)) continue;
         evaluatedCount++;
@@ -1639,6 +1975,7 @@ function buildLinkOptions(
       if (!baselineAlreadySmooth && uExitX >= 0.25 && uEntryX >= 0.25 && chordDist >= 2.0) {
         const maxHandle = Math.min(11.5, dx * 0.65);
         for (const [aIdx, scale] of ([0.26, 0.36] as const).entries()) {
+          if (evaluatedCount >= MAX_CHEAP_LINK_CANDIDATES_PER_PAIR) break;
           const candKey = `${ea.anchorKey}|${eb.anchorKey}|adap${aIdx}`;
           if (excludedKeys?.has(candKey)) continue;
           evaluatedCount++;
@@ -1688,7 +2025,7 @@ function buildLinkOptions(
       if (winner) choices.push(winner);
     }
   }
-  return choices;
+  return { choices, evaluatedCount };
 }
 
 /**
@@ -1791,11 +2128,19 @@ export function planTrajectoryRoute(
   };
 
   let layer: DpNode[] = [none];
+  const evaluatedCandidatesByPair: number[] = [];
   for (let i = 1; i < word.length; i++) {
     const pairIdx = i - 1;
     const excluded = overrides?.excludedCandidatesByPair?.get(pairIdx);
     const forceLift = overrides?.forcedLiftPairs?.has(pairIdx) ?? false;
-    const nextOpts = buildLinkOptions(word[i - 1], word[i], strength, excluded, forceLift);
+    const { choices: nextOpts, evaluatedCount } = buildLinkOptions(
+      word[i - 1],
+      word[i],
+      strength,
+      excluded,
+      forceLift
+    );
+    evaluatedCandidatesByPair.push(evaluatedCount);
     const nextLayer: DpNode[] = nextOpts.map((opt) => ({ ...opt, sum: Infinity }));
     const prevTotalArc = Math.max(1e-6, word[i - 1].mainTotalArc);
 
@@ -1915,6 +2260,7 @@ export function planTrajectoryRoute(
     runs,
     links,
     text: word.map((g) => g.txt).join(''),
+    evaluatedCandidatesByPair,
   };
 }
 

@@ -3,12 +3,18 @@ import type { ComposedLine, PlacedWord } from '../layout-engine/pageComposer';
 import { supported } from './penMotion.js';
 import { planTrajectoryRoute, type RoutePlanOverrides } from './trajectoryRoute';
 import {
+  classifyGlyphDescender,
   computeNaturalBelowU,
   getCompatibleTrajectoryAlternatives,
   optimizeWordTrajectorySpacing,
   placeTrajectoryWord,
   segmentToSegmentClosest,
 } from './trajectorySpacing';
+import {
+  inspectRoutedWordQuality,
+  isQualityRepairAcceptanceSafe,
+  type WordQualityInspection,
+} from './wordQualityCheck';
 
 const MAX_INTERLINE_ALT_EVALS = 16;
 const INTERLINE_CLEARANCE_MM = 0.16;
@@ -644,6 +650,46 @@ export function resolveInterlineLoopsForLines(params: {
       let bestQualityDiagnostics = word.wordQualityDiagnostics;
       let evalCount = 0;
 
+      const inspectWordState = (
+        gs: readonly GlyphSample[],
+        sh: readonly number[],
+        bU: number | undefined,
+        rOverrides: RoutePlanOverrides | undefined
+      ): WordQualityInspection | null => {
+        if (gs.length < 2 || bank.style.cursiveJoin <= 0.05) return null;
+        const gPlaced = placeTrajectoryWord({
+          glyphs: gs,
+          shiftsXHeight: sh,
+          xHeightMm: baseXHeightMm * sizeFactor,
+          widthScale: line.dynamics.effectiveWidthScale,
+          letterSpacing: bank.style.letterSpacing,
+          lineStepMm: effectiveLineStepMm,
+          wordScale: word.dynamics.scaleJitter,
+          tokenPlans: word.trajectoryTokenPlans,
+          belowU: bU,
+        });
+        const rPlan = planTrajectoryRoute(gPlaced.placed, bank.style.cursiveJoin, rOverrides);
+        const oTails = gs.map((g) => {
+          const d = classifyGlyphDescender(g);
+          return d.reliable && d.kind === 'open-tail';
+        });
+        return inspectRoutedWordQuality({
+          placed: gPlaced.placed,
+          route: rPlan,
+          cursiveJoin: bank.style.cursiveJoin,
+          openTailFlags: oTails,
+          forcedLiftPairs: rOverrides?.forcedLiftPairs,
+        });
+      };
+
+      const origQualityInspection = inspectWordState(
+        origGlyphs,
+        origShifts,
+        word.trajectoryBelowU,
+        word.trajectoryRouteOverrides
+      );
+      let bestQualityInspection = origQualityInspection;
+
       for (let round = 0; round < 2 && !bestResolved && evalCount < MAX_INTERLINE_ALT_EVALS; round++) {
         let roundImproved = false;
 
@@ -732,11 +778,36 @@ export function resolveInterlineLoopsForLines(params: {
               continue;
             }
 
-            // Never accept an interline swap that introduces a new severe word-level defect
+            // Never accept an interline swap that introduces a new severe word-level defect,
+            // creates an unwanted-break, or loses a clean/confident link on an unaffected seam (№17)
             const origDefectCount = origIntraline.qualityDiagnostics?.defectCountAfter ?? 0;
             const candDefectCount = candIntra.qualityDiagnostics?.defectCountAfter ?? 0;
             if (candDefectCount > origDefectCount) {
               continue;
+            }
+            const candQualityInspection = origQualityInspection
+              ? inspectWordState(
+                  candIntra.resolvedGlyphs,
+                  candIntra.shiftsXHeight,
+                  candFinalBelowU,
+                  candIntra.routeOverrides
+                )
+              : null;
+            if (origQualityInspection && bestQualityInspection && candQualityInspection) {
+              const affectedPairs = new Set<number>();
+              if (tIdx > 0) affectedPairs.add(tIdx - 1);
+              if (tIdx < candIntra.resolvedGlyphs.length - 1) affectedPairs.add(tIdx);
+              if (
+                !isQualityRepairAcceptanceSafe({
+                  baseline: origQualityInspection,
+                  incumbent: bestQualityInspection,
+                  candidate: candQualityInspection,
+                  allowedModifiedPairs: affectedPairs,
+                  requireImprovement: false,
+                })
+              ) {
+                continue;
+              }
             }
 
             const candTargets = collectLowerTargets(lineIdx, candWorld);
@@ -765,6 +836,7 @@ export function resolveInterlineLoopsForLines(params: {
               bestUnresolvedIntra = candIntra.unresolvedConflict;
               bestRouteOverrides = candIntra.routeOverrides;
               bestQualityDiagnostics = candIntra.qualityDiagnostics;
+              if (candQualityInspection) bestQualityInspection = candQualityInspection;
               roundImproved = true;
               if (bestResolved) break;
             }

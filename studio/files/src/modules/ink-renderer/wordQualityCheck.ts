@@ -1,5 +1,6 @@
 import type { GlyphSample } from '../handwriting-bank/types';
 import {
+  checkCurveStrokeCollision,
   isPointInsidePolygon,
   planTrajectoryRoute,
   type CanonicalPlacedGlyph,
@@ -16,6 +17,17 @@ export type WordQualityDefectKind =
   | 'protruding-stub'
   | 'stroke-collision';
 
+export type BoundaryLinkStatus = 'confident-link' | 'confident-lift' | 'ambiguous';
+
+export interface BoundaryLinkAssessment {
+  pairIndex: number;
+  eligible: boolean;
+  linked: boolean;
+  status: BoundaryLinkStatus;
+  forcedLift: boolean;
+  defectKinds: WordQualityDefectKind[];
+}
+
 export interface WordQualityDefect {
   kind: WordQualityDefectKind;
   /** Pair index in 0..(n-2) where the defect occurs */
@@ -31,10 +43,14 @@ export interface WordQualityInspection {
   totalSeverity: number;
   connectedPairs: number[];
   intentionalLiftPairs: number[];
+  /** Per-boundary independent connectivity & link-confidence assessment (№17) */
+  boundaryAssessments: BoundaryLinkAssessment[];
   /** Number of intact enclosed body counters across the word */
   intactCounterCount: number;
   /** Number of body counters invaded by a link curve */
   invadedCounterCount: number;
+  /** Separate count of diagnostic probe calls run by inspector (never mixed with replacement evals, №19) */
+  diagnosticProbeCalls: number;
   clean: boolean;
 }
 
@@ -46,12 +62,20 @@ export interface WordQualityDiagnostics {
   rolledBackAttempts: number;
   routeRetryCount: number;
   formRepairEvals: number;
+  diagnosticProbeCalls: number;
   unresolvedDefectKinds: WordQualityDefectKind[];
   intentionalLiftCount: number;
   connectedPairCount: number;
 }
 
 export const MAX_CHEAP_ROUTE_RETRIES = 4;
+
+const FATAL_LINK_DEFECT_KINDS = new Set<WordQualityDefectKind>([
+  'damaged-loop',
+  'closed-open-tail',
+  'stroke-collision',
+  'spurious-bridge',
+]);
 
 function pointToSegmentDist(
   px: number,
@@ -82,8 +106,9 @@ function polylineLength(pts: readonly { x: number; y: number }[]): number {
 }
 
 /**
- * Checks whether an active link curve passes through an unrelated stroke segment
- * (accounting for rendered pen thickness, excluding 6.0u arc around the link's own anchors).
+ * Delegates directly to the single shared stroke-collision detector in `trajectoryRoute.ts` (№16)
+ * so candidate evaluation and post-word quality inspection use identical arc-interval splitting
+ * and interpolated local stroke radius math.
  */
 function detectLinkStrokeCollision(
   pts: readonly CanonicalTrajectoryPoint[],
@@ -94,66 +119,24 @@ function detectLinkStrokeCollision(
 ): boolean {
   const m = pts.length;
   if (m < 3) return false;
-  const iStart = Math.max(1, Math.floor(m * 0.15));
-  const iEnd = Math.min(m - 2, Math.ceil(m * 0.85));
-
-  let linkMinX = Infinity;
-  let linkMaxX = -Infinity;
-  let linkMinY = Infinity;
-  let linkMaxY = -Infinity;
-  let linkMaxR = 0;
-  for (let idx = iStart; idx <= iEnd; idx++) {
-    const p = pts[idx];
-    if (p.x < linkMinX) linkMinX = p.x;
-    if (p.x > linkMaxX) linkMaxX = p.x;
-    if (p.y < linkMinY) linkMinY = p.y;
-    if (p.y > linkMaxY) linkMaxY = p.y;
-    if (p.r > linkMaxR) linkMaxR = p.r;
+  const xs = new Float64Array(m);
+  const ys = new Float64Array(m);
+  const rs = new Float64Array(m);
+  for (let i = 0; i < m; i++) {
+    xs[i] = pts[i].x;
+    ys[i] = pts[i].y;
+    rs[i] = pts[i].r;
   }
-
-  const collidesGlyph = (g: CanonicalPlacedGlyph, anchorArc: number): boolean => {
-    for (let sIdx = 0; sIdx < g.paths.length; sIdx++) {
-      const stroke = g.paths[sIdx];
-      const isMain = sIdx === 0;
-      for (let k = 0; k < stroke.length - 1; k++) {
-        const s0 = stroke[k];
-        const s1 = stroke[k + 1];
-        const segR = (s0.r + s1.r) * 0.5;
-        const padAll = linkMaxR + segR + 0.2;
-        const minX = s0.x < s1.x ? s0.x : s1.x;
-        const maxX = s0.x > s1.x ? s0.x : s1.x;
-        if (linkMaxX + padAll < minX || linkMinX - padAll > maxX) continue;
-        const minY = s0.y < s1.y ? s0.y : s1.y;
-        const maxY = s0.y > s1.y ? s0.y : s1.y;
-        if (linkMaxY + padAll < minY || linkMinY - padAll > maxY) continue;
-
-        if (isMain) {
-          const midArc = (g.mainCumArc[k] + g.mainCumArc[k + 1]) * 0.5;
-          if (Math.abs(midArc - anchorArc) < 6.0) continue;
-        }
-
-        for (let idx = iStart; idx <= iEnd; idx++) {
-          const p = pts[idx];
-          const pad = p.r + segR + 0.2;
-          if (
-            p.x + pad < minX ||
-            p.x - pad > maxX ||
-            p.y + pad < minY ||
-            p.y - pad > maxY
-          ) {
-            continue;
-          }
-          const d = pointToSegmentDist(p.x, p.y, s0.x, s0.y, s1.x, s1.y);
-          if (d < p.r + segR - 0.5) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  };
-
-  return collidesGlyph(l, leftArc) || collidesGlyph(r, rightArc);
+  return checkCurveStrokeCollision({
+    xs,
+    ys,
+    rs,
+    m,
+    l,
+    r,
+    leftAnchorArc: leftArc,
+    rightAnchorArc: rightArc,
+  });
 }
 
 /**
@@ -242,7 +225,6 @@ function hasUntrimmedProtrudingStub(
   if (nearestEndDist <= 2.5 || nearestEndDist > 10.5) return false;
 
   const endPt = distToEnd <= distToStart ? g.main[g.main.length - 1] : g.main[0];
-  // Find anchor coordinates
   const nearestEdge = g.edges[side].find((e) => Math.abs(e.arcPos - anchorArc) <= 1.0);
   if (!nearestEdge) return false;
 
@@ -253,28 +235,119 @@ function hasUntrimmedProtrudingStub(
   return dx >= 3.0 && dy <= 4.5 && dy <= dx * 0.65;
 }
 
+/** Evaluates all structural defects on a single active link curve. */
+function evaluateActiveLinkDefects(params: {
+  link: NonNullable<CanonicalPlannedRoute['links'][number]>;
+  pairIndex: number;
+  l: CanonicalPlacedGlyph;
+  r: CanonicalPlacedGlyph;
+  strength: number;
+  leftIsOpenTail: boolean;
+  rightIsOpenTail: boolean;
+}): { defects: WordQualityDefect[]; invadedCounter: boolean } {
+  const { link, pairIndex, l, r, strength, leftIsOpenTail, rightIsOpenTail } = params;
+  const pairDefects: WordQualityDefect[] = [];
+  const pts = link.pts;
+  const len = polylineLength(pts);
+  const dy = Math.abs(pts[pts.length - 1].y - pts[0].y);
+  const dx = pts[pts.length - 1].x - pts[0].x;
+
+  // 1. Spurious / awkward / stretched bridge
+  const tooLong = len > 34;
+  const tooSteepDrop = dy > 28;
+  const tooSharpTurn = link.exitTurnDeg > 55 || link.entryTurnDeg > 55;
+  const tooExpensive = link.cost > 15.6 * strength;
+  const backtracks = dx < -0.5;
+  if (tooLong || tooSteepDrop || tooSharpTurn || tooExpensive || backtracks) {
+    const sev =
+      3.0 +
+      (tooLong ? (len - 34) * 0.2 : 0) +
+      (tooSharpTurn ? Math.max(link.exitTurnDeg, link.entryTurnDeg) * 0.04 : 0) +
+      (tooExpensive ? (link.cost - 15.6 * strength) * 0.5 : 0);
+    pairDefects.push({
+      kind: 'spurious-bridge',
+      pairIndex,
+      severity: Number(sev.toFixed(3)),
+      candidateKey: link.candidateKey,
+    });
+  }
+
+  // 2. Damaged loop/counter or closed open-tail
+  const { invadedCounter, closedOpenTail } = inspectLinkLoopAndTailSafety(
+    pts,
+    l,
+    r,
+    leftIsOpenTail,
+    rightIsOpenTail
+  );
+  if (invadedCounter) {
+    pairDefects.push({
+      kind: 'damaged-loop',
+      pairIndex,
+      severity: 6.0,
+      candidateKey: link.candidateKey,
+    });
+  }
+  if (closedOpenTail) {
+    pairDefects.push({
+      kind: 'closed-open-tail',
+      pairIndex,
+      severity: 5.5,
+      candidateKey: link.candidateKey,
+    });
+  }
+
+  // 3. Shared thickness-aware stroke collision on active link (№16)
+  if (detectLinkStrokeCollision(pts, l, r, link.firstArc, link.lastArc)) {
+    pairDefects.push({
+      kind: 'stroke-collision',
+      pairIndex,
+      severity: 4.5,
+      candidateKey: link.candidateKey,
+    });
+  }
+
+  // 4. Protruding untrimmed second-tail stub
+  if (
+    hasUntrimmedProtrudingStub(l, link.firstArc, 1, Boolean(link.trimsLeftStub)) ||
+    hasUntrimmedProtrudingStub(r, link.lastArc, 0, Boolean(link.trimsRightStub))
+  ) {
+    pairDefects.push({
+      kind: 'protruding-stub',
+      pairIndex,
+      severity: 2.2,
+      candidateKey: link.candidateKey,
+    });
+  }
+
+  return { defects: pairDefects, invadedCounter };
+}
+
 /**
- * Post-selection & post-interline geometric inspection of a finalized routed word (№15).
+ * Post-selection & post-interline geometric inspection of a finalized routed word (№15, №16, №17).
  * Distinguishes real defects (unwanted break, spurious bridge, closed open-tail, damaged loop/counter,
  * protruding stub, stroke collision) from clean intentional pen lifts.
- * Checks local seam neighborhoods and free interior counters (not naive whole-word components).
+ * Never treats absence of a link caused by `forcedLiftPairs` as evidence of an intentional lift!
  */
 export function inspectRoutedWordQuality(params: {
   placed: readonly CanonicalPlacedGlyph[];
   route: CanonicalPlannedRoute;
   cursiveJoin: number;
   openTailFlags?: readonly boolean[];
+  forcedLiftPairs?: ReadonlySet<number>;
 }): WordQualityInspection {
-  const { placed, route, cursiveJoin, openTailFlags } = params;
+  const { placed, route, cursiveJoin, openTailFlags, forcedLiftPairs } = params;
   const defects: WordQualityDefect[] = [];
   const connectedPairs: number[] = [];
   const intentionalLiftPairs: number[] = [];
+  const boundaryAssessments: BoundaryLinkAssessment[] = [];
 
   let totalCounters = 0;
   for (const g of placed) {
     totalCounters += g.bodyCounters.length;
   }
   let invadedCounterCount = 0;
+  let diagnosticProbeCalls = 0;
 
   const strength = Math.max(0.25, cursiveJoin);
 
@@ -283,130 +356,147 @@ export function inspectRoutedWordQuality(params: {
     const l = placed[i - 1];
     const r = placed[i];
     const link = route.links[pairIndex];
+    const forcedLift = Boolean(forcedLiftPairs?.has(pairIndex));
 
     if (!isPairEligible(l, r) || cursiveJoin <= 0.05) {
+      boundaryAssessments.push({
+        pairIndex,
+        eligible: false,
+        linked: false,
+        status: 'confident-lift',
+        forcedLift: false,
+        defectKinds: [],
+      });
       continue;
     }
 
+    const leftIsOpenTail = Boolean(openTailFlags?.[i - 1]);
+    const rightIsOpenTail = Boolean(openTailFlags?.[i]);
+
     const active = Boolean(link && link.pts.length >= 2);
     if (!active) {
-      // Distinguish intentional pen lift from an unwanted break:
-      // Check if two well-aligned close anchors with no barrier existed (only flag as unwanted break
-      // when cursiveJoin is substantial and there is a close aligned gap with a feasible curve).
-      let hasCloseAlignedAnchors = false;
+      // Distinguish genuine intentional pen lift from an unwanted break:
+      // Check across the FULL physical planner span (dx in [0.3, 37], |dy| <= 39) so a clean link
+      // at dx = 18..34 is NEVER misclassified as an intentional lift when dropped by forcedLiftPairs!
+      let hasFeasibleAnchorSpan = false;
       if (cursiveJoin >= 0.35 && l.edges[1].length > 0 && r.edges[0].length > 0) {
         for (const ea of l.edges[1]) {
           for (const eb of r.edges[0]) {
             const dx = eb.x - ea.x;
             const dy = Math.abs(eb.y - ea.y);
-            if (dx >= 0.8 && dx <= 15.0 && dy <= 10.0 && ea.score <= 2.5 && eb.score <= 2.5) {
-              hasCloseAlignedAnchors = true;
+            if (dx >= 0.3 && dx <= 37.0 && dy <= 39.0) {
+              hasFeasibleAnchorSpan = true;
               break;
             }
           }
-          if (hasCloseAlignedAnchors) break;
+          if (hasFeasibleAnchorSpan) break;
         }
       }
 
-      if (hasCloseAlignedAnchors) {
+      if (hasFeasibleAnchorSpan) {
+        diagnosticProbeCalls++;
         const probe = planTrajectoryRoute([l, r], cursiveJoin);
         const probeLink = probe.links[0];
-        const probeClean =
-          Boolean(probeLink && probeLink.pts.length >= 2) &&
-          probeLink.cost <= 11.5 * strength &&
-          probeLink.exitTurnDeg <= 40 &&
-          probeLink.entryTurnDeg <= 40;
+        let probeClean = false;
+        let probeViable = false;
+        if (probeLink && probeLink.pts.length >= 2) {
+          const probeEval = evaluateActiveLinkDefects({
+            link: probeLink,
+            pairIndex,
+            l,
+            r,
+            strength,
+            leftIsOpenTail,
+            rightIsOpenTail,
+          });
+          const hasFatal = probeEval.defects.some((d) => FATAL_LINK_DEFECT_KINDS.has(d.kind));
+          probeViable = probeEval.defects.length === 0;
+          probeClean =
+            !hasFatal &&
+            probeEval.defects.length === 0 &&
+            probeLink.cost <= 13.5 * strength &&
+            probeLink.exitTurnDeg <= 45 &&
+            probeLink.entryTurnDeg <= 45;
+        }
+
         if (probeClean) {
           defects.push({
             kind: 'unwanted-break',
             pairIndex,
             severity: 2.5,
           });
+          boundaryAssessments.push({
+            pairIndex,
+            eligible: true,
+            linked: false,
+            status: 'ambiguous',
+            forcedLift,
+            defectKinds: ['unwanted-break'],
+          });
+        } else if (forcedLift && probeViable) {
+          // Forced lift suppressed a viable (non-defective) link: never call this a confident intentional lift
+          boundaryAssessments.push({
+            pairIndex,
+            eligible: true,
+            linked: false,
+            status: 'ambiguous',
+            forcedLift: true,
+            defectKinds: [],
+          });
         } else {
           intentionalLiftPairs.push(pairIndex);
+          boundaryAssessments.push({
+            pairIndex,
+            eligible: true,
+            linked: false,
+            status: 'confident-lift',
+            forcedLift,
+            defectKinds: [],
+          });
         }
       } else {
         intentionalLiftPairs.push(pairIndex);
+        boundaryAssessments.push({
+          pairIndex,
+          eligible: true,
+          linked: false,
+          status: 'confident-lift',
+          forcedLift,
+          defectKinds: [],
+        });
       }
       continue;
     }
 
     connectedPairs.push(pairIndex);
-    const pts = link.pts;
-    const len = polylineLength(pts);
-    const dy = Math.abs(pts[pts.length - 1].y - pts[0].y);
-    const dx = pts[pts.length - 1].x - pts[0].x;
-
-    // 1. Spurious / awkward / stretched bridge
-    const tooLong = len > 34;
-    const tooSteepDrop = dy > 28;
-    const tooSharpTurn = link.exitTurnDeg > 55 || link.entryTurnDeg > 55;
-    const tooExpensive = link.cost > 15.6 * strength;
-    const backtracks = dx < -0.5;
-    if (tooLong || tooSteepDrop || tooSharpTurn || tooExpensive || backtracks) {
-      const sev =
-        3.0 +
-        (tooLong ? (len - 34) * 0.2 : 0) +
-        (tooSharpTurn ? Math.max(link.exitTurnDeg, link.entryTurnDeg) * 0.04 : 0) +
-        (tooExpensive ? (link.cost - 15.6 * strength) * 0.5 : 0);
-      defects.push({
-        kind: 'spurious-bridge',
-        pairIndex,
-        severity: Number(sev.toFixed(3)),
-        candidateKey: link.candidateKey,
-      });
-    }
-
-    // 2. Damaged loop/counter or closed open-tail
-    const leftIsOpenTail = Boolean(openTailFlags?.[i - 1]);
-    const rightIsOpenTail = Boolean(openTailFlags?.[i]);
-    const { invadedCounter, closedOpenTail } = inspectLinkLoopAndTailSafety(
-      pts,
+    const { defects: pairDefects, invadedCounter } = evaluateActiveLinkDefects({
+      link,
+      pairIndex,
       l,
       r,
+      strength,
       leftIsOpenTail,
-      rightIsOpenTail
-    );
-    if (invadedCounter) {
-      invadedCounterCount++;
-      defects.push({
-        kind: 'damaged-loop',
-        pairIndex,
-        severity: 6.0,
-        candidateKey: link.candidateKey,
-      });
-    }
-    if (closedOpenTail) {
-      defects.push({
-        kind: 'closed-open-tail',
-        pairIndex,
-        severity: 5.5,
-        candidateKey: link.candidateKey,
-      });
-    }
+      rightIsOpenTail,
+    });
+    if (invadedCounter) invadedCounterCount++;
+    for (const d of pairDefects) defects.push(d);
 
-    // 3. Thickness-aware stroke collision on active link
-    if (detectLinkStrokeCollision(pts, l, r, link.firstArc, link.lastArc)) {
-      defects.push({
-        kind: 'stroke-collision',
-        pairIndex,
-        severity: 4.5,
-        candidateKey: link.candidateKey,
-      });
-    }
+    const status: BoundaryLinkStatus =
+      pairDefects.length === 0 &&
+      link.cost <= 12.5 * strength &&
+      link.exitTurnDeg <= 42 &&
+      link.entryTurnDeg <= 42
+        ? 'confident-link'
+        : 'ambiguous';
 
-    // 4. Protruding untrimmed second-tail stub
-    if (
-      hasUntrimmedProtrudingStub(l, link.firstArc, 1, Boolean(link.trimsLeftStub)) ||
-      hasUntrimmedProtrudingStub(r, link.lastArc, 0, Boolean(link.trimsRightStub))
-    ) {
-      defects.push({
-        kind: 'protruding-stub',
-        pairIndex,
-        severity: 2.2,
-        candidateKey: link.candidateKey,
-      });
-    }
+    boundaryAssessments.push({
+      pairIndex,
+      eligible: true,
+      linked: true,
+      status,
+      forcedLift: false,
+      defectKinds: pairDefects.map((d) => d.kind),
+    });
   }
 
   const totalSeverity = defects.reduce((acc, d) => acc + d.severity, 0);
@@ -415,10 +505,95 @@ export function inspectRoutedWordQuality(params: {
     totalSeverity: Number(totalSeverity.toFixed(3)),
     connectedPairs,
     intentionalLiftPairs,
+    boundaryAssessments,
     intactCounterCount: Math.max(0, totalCounters - invadedCounterCount),
     invadedCounterCount,
+    diagnosticProbeCalls,
     clean: defects.length === 0,
   };
+}
+
+/**
+ * Shared per-boundary acceptance guard for route retry, Step 3D form swap, and interline swap (№17):
+ * - Never increases enclosed counter invasion.
+ * - Never accepts a new `unwanted-break` on ANY boundary (including the target boundary).
+ * - Never drops a clean or initially-confident link on any boundary that lacked a fatal structural defect.
+ * - Never introduces any new defect on an unaffected boundary (preserving earlier repairs).
+ * - Requires strict improvement in total severity (or defect count at equal/lower severity) when `requireImprovement` is true.
+ */
+export function isQualityRepairAcceptanceSafe(params: {
+  baseline: WordQualityInspection;
+  incumbent: WordQualityInspection;
+  candidate: WordQualityInspection;
+  allowedModifiedPairs: ReadonlySet<number>;
+  requireImprovement?: boolean;
+  minSeverityGain?: number;
+}): boolean {
+  const {
+    baseline,
+    incumbent,
+    candidate,
+    allowedModifiedPairs,
+    requireImprovement = true,
+    minSeverityGain = 0.1,
+  } = params;
+
+  if (candidate.invadedCounterCount > incumbent.invadedCounterCount) return false;
+
+  // 1. NEVER accept a new unwanted-break on ANY pair (even if totalSeverity would drop!)
+  for (const d of candidate.defects) {
+    if (d.kind === 'unwanted-break') {
+      const alreadyBroken = incumbent.defects.some(
+        (prev) => prev.pairIndex === d.pairIndex && prev.kind === 'unwanted-break'
+      );
+      if (!alreadyBroken) return false;
+    }
+  }
+
+  // 2. Protect clean/confident links & preserve unaffected boundaries
+  const pairCount = Math.min(incumbent.boundaryAssessments.length, candidate.boundaryAssessments.length);
+  for (let p = 0; p < pairCount; p++) {
+    const incB = incumbent.boundaryAssessments[p];
+    const candB = candidate.boundaryAssessments[p];
+    const baseB = baseline.boundaryAssessments[p];
+    if (!incB.eligible) continue;
+
+    const incHasFatal = incB.defectKinds.some((k) => FATAL_LINK_DEFECT_KINDS.has(k));
+
+    // Never lose a clean/confident link when incumbent had no fatal structural defect on this seam
+    if (incB.linked && !incHasFatal && !candB.linked) {
+      if (incB.status === 'confident-link' || incB.defectKinds.length === 0 || baseB?.status === 'confident-link') {
+        return false;
+      }
+    }
+
+    // On pairs outside the explicitly targeted boundary set, never worsen or lose a prior repair
+    if (!allowedModifiedPairs.has(p)) {
+      if (incB.linked && !candB.linked && !incHasFatal) return false;
+      for (const dk of candB.defectKinds) {
+        if (!incB.defectKinds.includes(dk)) return false;
+      }
+      if (incB.defectKinds.length === 0 && candB.defectKinds.length > 0) return false;
+    }
+  }
+
+  // 3. Never introduce a new defect on any unaffected pair
+  for (const d of candidate.defects) {
+    if (!allowedModifiedPairs.has(d.pairIndex)) {
+      const existed = incumbent.defects.some(
+        (prev) => prev.pairIndex === d.pairIndex && prev.kind === d.kind
+      );
+      if (!existed) return false;
+    }
+  }
+
+  if (!requireImprovement) return true;
+
+  return (
+    candidate.totalSeverity < incumbent.totalSeverity - minSeverityGain ||
+    (candidate.defects.length < incumbent.defects.length &&
+      candidate.totalSeverity <= incumbent.totalSeverity)
+  );
 }
 
 export function cloneRouteOverrides(overrides?: RoutePlanOverrides): {
@@ -433,6 +608,33 @@ export function cloneRouteOverrides(overrides?: RoutePlanOverrides): {
   }
   const forcedLiftPairs = new Set<number>(overrides?.forcedLiftPairs ?? []);
   return { excludedCandidatesByPair, forcedLiftPairs };
+}
+
+/**
+ * Returns a copy of `overrides` preserving ONLY repairs on pairs outside `clearedPairs`
+ * (e.g. when a form swap modifies `tokenIdx`, pairs not touching `tokenIdx` keep their repairs, №17).
+ */
+export function filterRouteOverridesExcludingPairs(
+  overrides: RoutePlanOverrides | undefined,
+  clearedPairs: ReadonlySet<number>
+): RoutePlanOverrides | undefined {
+  if (!overrides) return undefined;
+  const excludedCandidatesByPair = new Map<number, Set<string>>();
+  if (overrides.excludedCandidatesByPair) {
+    for (const [k, set] of overrides.excludedCandidatesByPair.entries()) {
+      if (!clearedPairs.has(k) && set.size > 0) {
+        excludedCandidatesByPair.set(k, new Set(set));
+      }
+    }
+  }
+  const forcedLiftPairs = new Set<number>();
+  if (overrides.forcedLiftPairs) {
+    for (const k of overrides.forcedLiftPairs) {
+      if (!clearedPairs.has(k)) forcedLiftPairs.add(k);
+    }
+  }
+  const res = { excludedCandidatesByPair, forcedLiftPairs };
+  return hasNonEmptyRouteOverrides(res) ? res : undefined;
 }
 
 export function hasNonEmptyRouteOverrides(overrides?: RoutePlanOverrides): boolean {
@@ -453,84 +655,76 @@ export interface RouteRepairOutcome {
   inspectionAfter: WordQualityInspection;
   routeRetryCount: number;
   rolledBackAttempts: number;
+  diagnosticProbeCalls: number;
   repaired: boolean;
 }
 
 /**
- * Bounded route-level quality repair (№15 Step 1, cheap retries <= MAX_CHEAP_ROUTE_RETRIES = 4):
+ * Bounded route-level quality repair (№15 Step 1, №17 protected decision & multi-defect progression):
  * - If the word is already clean, returns immediately without touching the route.
  * - For defective active bridges (spurious-bridge, stroke-collision, damaged-loop, closed-open-tail,
  *   protruding-stub), first excludes the offending candidate key to try the next valid anchor/curve,
- *   then tries a clean natural pen lift if needed.
- * - Strictly rolls back any attempt that worsens severity, introduces a defect on a clean neighbor
- *   seam, violates physical bounds (`validateBounds`), or increases counter invasion.
+ *   then tries a clean natural pen lift ONLY if it does NOT create an `unwanted-break` or drop a clean link.
+ * - If the highest-severity defect cannot be fixed safely, marks that pair unresolvable and continues
+ *   within `MAX_CHEAP_ROUTE_RETRIES = 4` so another independent defect in the word still gets repaired!
  */
 export function repairWordRouteWithRollback(params: {
   placed: readonly CanonicalPlacedGlyph[];
   initialRoute: CanonicalPlannedRoute;
   cursiveJoin: number;
   openTailFlags?: readonly boolean[];
+  initialOverrides?: RoutePlanOverrides;
   validateBounds?: (route: CanonicalPlannedRoute) => boolean;
 }): RouteRepairOutcome {
-  const { placed, initialRoute, cursiveJoin, openTailFlags, validateBounds } = params;
+  const { placed, initialRoute, cursiveJoin, openTailFlags, initialOverrides, validateBounds } = params;
   const inspectionBefore = inspectRoutedWordQuality({
     placed,
     route: initialRoute,
     cursiveJoin,
     openTailFlags,
+    forcedLiftPairs: initialOverrides?.forcedLiftPairs,
   });
 
   if (inspectionBefore.clean || cursiveJoin <= 0.05) {
     return {
       route: initialRoute,
+      overrides: hasNonEmptyRouteOverrides(initialOverrides) ? initialOverrides : undefined,
       inspectionBefore,
       inspectionAfter: inspectionBefore,
       routeRetryCount: 0,
       rolledBackAttempts: 0,
+      diagnosticProbeCalls: inspectionBefore.diagnosticProbeCalls,
       repaired: false,
     };
   }
 
   let bestRoute = initialRoute;
   let bestInspection = inspectionBefore;
-  let bestOverrides = cloneRouteOverrides();
+  let bestOverrides = cloneRouteOverrides(initialOverrides);
   let routeRetryCount = 0;
   let rolledBackAttempts = 0;
-
-  const isStrictlyBetter = (
-    candInsp: WordQualityInspection,
-    incInsp: WordQualityInspection,
-    targetPair: number
-  ): boolean => {
-    if (candInsp.invadedCounterCount > incInsp.invadedCounterCount) return false;
-    // Never introduce a new defect on a previously clean neighbor pair
-    for (const d of candInsp.defects) {
-      if (d.pairIndex !== targetPair) {
-        const existed = incInsp.defects.some(
-          (prev) => prev.pairIndex === d.pairIndex && prev.kind === d.kind
-        );
-        if (!existed) return false;
-      }
-    }
-    return (
-      candInsp.totalSeverity < incInsp.totalSeverity - 0.1 ||
-      (candInsp.defects.length < incInsp.defects.length &&
-        candInsp.totalSeverity <= incInsp.totalSeverity)
-    );
-  };
+  let diagnosticProbeCalls = inspectionBefore.diagnosticProbeCalls;
+  const unresolvablePairs = new Set<number>();
 
   while (!bestInspection.clean && routeRetryCount < MAX_CHEAP_ROUTE_RETRIES) {
-    // Pick highest-severity actionable defect
+    // Pick highest-severity actionable defect not yet marked unresolvable
     const sorted = bestInspection.defects
       .slice()
       .sort((a, b) => b.severity - a.severity || a.pairIndex - b.pairIndex);
-    const target = sorted.find((d) => d.kind !== 'unwanted-break');
+    const target = sorted.find(
+      (d) => d.kind !== 'unwanted-break' && !unresolvablePairs.has(d.pairIndex)
+    );
     if (!target) break;
 
+    const allowedPairs = new Set<number>([target.pairIndex]);
     let acceptedThisRound = false;
 
     // Attempt A: exclude offending candidateKey to try next valid anchor/curve
-    if (target.candidateKey && target.candidateKey !== 'lift' && routeRetryCount < MAX_CHEAP_ROUTE_RETRIES) {
+    if (
+      target.candidateKey &&
+      target.candidateKey !== 'lift' &&
+      routeRetryCount < MAX_CHEAP_ROUTE_RETRIES
+    ) {
       routeRetryCount++;
       const candOverrides = cloneRouteOverrides(bestOverrides);
       const set = candOverrides.excludedCandidatesByPair.get(target.pairIndex) ?? new Set<string>();
@@ -544,9 +738,19 @@ export function repairWordRouteWithRollback(params: {
         route: candRoute,
         cursiveJoin,
         openTailFlags,
+        forcedLiftPairs: candOverrides.forcedLiftPairs,
       });
+      diagnosticProbeCalls += candInsp.diagnosticProbeCalls;
 
-      if (boundsOk && isStrictlyBetter(candInsp, bestInspection, target.pairIndex)) {
+      if (
+        boundsOk &&
+        isQualityRepairAcceptanceSafe({
+          baseline: inspectionBefore,
+          incumbent: bestInspection,
+          candidate: candInsp,
+          allowedModifiedPairs: allowedPairs,
+        })
+      ) {
         bestRoute = candRoute;
         bestInspection = candInsp;
         bestOverrides = candOverrides;
@@ -556,9 +760,14 @@ export function repairWordRouteWithRollback(params: {
       }
     }
 
-    // Attempt B: if still defective on target pair, try clean natural pen lift on this pair
+    // Attempt B: if still defective on target pair and it has a fatal structural defect,
+    // try clean natural pen lift on this pair (strictly blocked if it causes unwanted-break!)
+    const targetHasFatal = bestInspection.defects.some(
+      (d) => d.pairIndex === target.pairIndex && FATAL_LINK_DEFECT_KINDS.has(d.kind)
+    );
     if (
       !acceptedThisRound &&
+      targetHasFatal &&
       !bestOverrides.forcedLiftPairs.has(target.pairIndex) &&
       routeRetryCount < MAX_CHEAP_ROUTE_RETRIES
     ) {
@@ -573,9 +782,19 @@ export function repairWordRouteWithRollback(params: {
         route: candRoute,
         cursiveJoin,
         openTailFlags,
+        forcedLiftPairs: candOverrides.forcedLiftPairs,
       });
+      diagnosticProbeCalls += candInsp.diagnosticProbeCalls;
 
-      if (boundsOk && isStrictlyBetter(candInsp, bestInspection, target.pairIndex)) {
+      if (
+        boundsOk &&
+        isQualityRepairAcceptanceSafe({
+          baseline: inspectionBefore,
+          incumbent: bestInspection,
+          candidate: candInsp,
+          allowedModifiedPairs: allowedPairs,
+        })
+      ) {
         bestRoute = candRoute;
         bestInspection = candInsp;
         bestOverrides = candOverrides;
@@ -585,7 +804,10 @@ export function repairWordRouteWithRollback(params: {
       }
     }
 
-    if (!acceptedThisRound) break;
+    if (!acceptedThisRound) {
+      // Do NOT abort the entire word! Mark this pair unresolvable and give remaining independent defects a chance.
+      unresolvablePairs.add(target.pairIndex);
+    }
   }
 
   return {
@@ -595,6 +817,7 @@ export function repairWordRouteWithRollback(params: {
     inspectionAfter: bestInspection,
     routeRetryCount,
     rolledBackAttempts,
+    diagnosticProbeCalls,
     repaired: bestInspection.totalSeverity < inspectionBefore.totalSeverity - 0.1,
   };
 }

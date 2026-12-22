@@ -14,8 +14,10 @@ import {
 } from './trajectoryRoute';
 import {
   cloneRouteOverrides,
+  filterRouteOverridesExcludingPairs,
   hasNonEmptyRouteOverrides,
   inspectRoutedWordQuality,
+  isQualityRepairAcceptanceSafe,
   repairWordRouteWithRollback,
   type WordQualityDiagnostics,
 } from './wordQualityCheck';
@@ -155,6 +157,7 @@ export interface TrajectorySpacingRuntimeStats {
   cacheHits: number;
   cacheMisses: number;
   freshContextPlanEvals: number;
+  diagnosticProbeCalls: number;
 }
 
 const runtimeSpacingStats: TrajectorySpacingRuntimeStats = {
@@ -162,9 +165,10 @@ const runtimeSpacingStats: TrajectorySpacingRuntimeStats = {
   cacheHits: 0,
   cacheMisses: 0,
   freshContextPlanEvals: 0,
+  diagnosticProbeCalls: 0,
 };
 
-/** Strictly numeric runtime telemetry for cache hits & fresh Step 3C evaluations (never logs text). */
+/** Strictly numeric runtime telemetry for cache hits, fresh Step 3C/3D evals, and diagnostic probes (never logs text). */
 export function getTrajectorySpacingRuntimeStats(): TrajectorySpacingRuntimeStats {
   return { ...runtimeSpacingStats };
 }
@@ -174,6 +178,7 @@ export function resetTrajectorySpacingRuntimeStats(): void {
   runtimeSpacingStats.cacheHits = 0;
   runtimeSpacingStats.cacheMisses = 0;
   runtimeSpacingStats.freshContextPlanEvals = 0;
+  runtimeSpacingStats.diagnosticProbeCalls = 0;
 }
 
 type PlacedTrajectoryGlyph = CanonicalPlacedGlyph;
@@ -1849,7 +1854,10 @@ function polygonAreaAndPerimeter(poly: readonly SimplePt[]): { area: number; per
   return { area: Math.abs(sum2) * 0.5, perimeter: perim };
 }
 
-const MAX_DESCENDER_STROKE_RAW_POINTS = 600;
+/** Fast raw input-size safety cap (matches penMotion.js limit) — never penalizes dense linear/dup points <= 20k */
+const MAX_DESCENDER_RAW_SAFETY_POINTS = 20000;
+/** Geometric complexity cap evaluated AFTER O(n) canonical collapse (№19) */
+const MAX_DESCENDER_CANONICAL_POINTS = 600;
 const MAX_DESCENDER_STROKE_ARC_U = 420;
 const MAX_DESCENDER_SEGMENTS = 180;
 const MAX_DESCENDER_PAIR_CHECKS = 4000;
@@ -1858,10 +1866,11 @@ const MAX_DESCENDER_POLY_EVALS = 180;
 /**
  * Classifies a trajectory glyph's descender shape geometrically ('none' | 'open-tail' | 'closed-loop' | 'ambiguous'):
  * - Direction-invariant (identical in forward and reverse stroke order via symmetric arc resampling).
- * - Checks actual enclosed cavity space below baseline (y >= -2) accounting for rendered pen thickness (rP + rQ).
- * - Strictly bounded BEFORE large allocations & O(M^2) pair scans (Review #10 P2):
- *   pathological densely coiled backtracking strokes return `{ kind: 'ambiguous', reliable: false, budgetExceeded: true }`
- *   quickly without mutating the glyph.
+ * - Point-density invariant (№19): separates fast raw input-size safety check (20,000 pts) from
+ *   geometric complexity budget evaluated AFTER O(n) canonical collapse, so duplicated points,
+ *   exact midpoints, and uneven linear subdivisions produce identical classification.
+ * - Strictly bounded BEFORE O(M^2) pair scans (Review #10 P2): pathological coiled spirals return
+ *   `{ kind: 'ambiguous', reliable: false, budgetExceeded: true }` quickly without mutating the glyph.
  */
 export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassification {
   const cached = glyphDescenderCache.get(glyph);
@@ -1888,7 +1897,21 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
 
   for (const rawStroke of glyph.penPaths) {
     if (!rawStroke || rawStroke.length < 2) continue;
-    // Fast pre-allocation guard on raw stroke length & cumulative physical arc
+
+    // 1) Fast raw input-size safety guard BEFORE allocations
+    if (rawStroke.length > MAX_DESCENDER_RAW_SAFETY_POINTS) {
+      let hasDeepPoint = false;
+      const stride = Math.max(1, Math.floor(rawStroke.length / 2000));
+      for (let i = 0; i < rawStroke.length; i += stride) {
+        const y = (rawStroke[i][1] / 4 - baseU) * scaleTo40;
+        if (y > globalMaxY) globalMaxY = y;
+        if (y >= 10) hasDeepPoint = true;
+      }
+      if (hasDeepPoint) budgetExceeded = true;
+      continue;
+    }
+
+    // 2) Single O(n) pass for vertical depth and physical arc length (invariant to duplicates/subdivisions!)
     let strokeMaxY = -Infinity;
     let strokeArcU = 0;
     let prevX = (rawStroke[0][0] / 4) * scaleTo40;
@@ -1896,7 +1919,6 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
     if (prevY > strokeMaxY) strokeMaxY = prevY;
     if (prevY > globalMaxY) globalMaxY = prevY;
 
-    const rawTooManyPts = rawStroke.length > MAX_DESCENDER_STROKE_RAW_POINTS;
     let arcTooLong = false;
     for (let i = 1; i < rawStroke.length; i++) {
       const x = (rawStroke[i][0] / 4) * scaleTo40;
@@ -1913,12 +1935,13 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
 
     if (strokeMaxY < 10) continue;
 
-    if (rawTooManyPts || arcTooLong) {
+    if (arcTooLong) {
       budgetExceeded = true;
       continue;
     }
 
-    const pts: SimplePt[] = new Array(rawStroke.length);
+    // 3) O(n) canonical collapse BEFORE geometric point-count complexity budget (№19)
+    const rawCanonIn: CanonicalTrajectoryPoint[] = new Array(rawStroke.length);
     for (let i = 0; i < rawStroke.length; i++) {
       const x = (rawStroke[i][0] / 4) * scaleTo40;
       const y = (rawStroke[i][1] / 4 - baseU) * scaleTo40;
@@ -1926,7 +1949,18 @@ export function classifyGlyphDescender(glyph: GlyphSample): GlyphDescenderClassi
         typeof rawStroke[i][2] === 'number' && rawStroke[i][2] > 0
           ? (rawStroke[i][2] / 4) * scaleTo40
           : 1.5;
-      pts[i] = { x, y, r };
+      const a = typeof rawStroke[i][3] === 'number' ? rawStroke[i][3] : 235;
+      rawCanonIn[i] = { x, y, r, a };
+    }
+    const canonical = canonicalizePenStroke(rawCanonIn);
+    if (canonical.length > MAX_DESCENDER_CANONICAL_POINTS) {
+      budgetExceeded = true;
+      continue;
+    }
+
+    const pts: SimplePt[] = new Array(canonical.length);
+    for (let i = 0; i < canonical.length; i++) {
+      pts[i] = { x: canonical[i].x, y: canonical[i].y, r: canonical[i].r };
     }
     descenderStrokes.push(pts);
   }
@@ -3711,6 +3745,7 @@ export function optimizeWordTrajectorySpacing(
     let curInspection = routeRepair.inspectionAfter;
     let rolledBackAttempts = routeRepair.rolledBackAttempts;
     let formRepairEvals = 0;
+    let diagnosticProbeCalls = routeRepair.diagnosticProbeCalls;
 
     if (routeRepair.repaired && routeRepair.overrides) {
       bestRouteOverrides = routeRepair.overrides;
@@ -3732,23 +3767,41 @@ export function optimizeWordTrajectorySpacing(
       bestBottomMm = updatedBounds.bottomMm;
     }
 
-    // Step 3D.2: ONLY if defects remain AND unlocked alternatives exist within the shared 12-eval cap
+    // Step 3D.2: ONLY if defects remain AND unlocked alternatives exist within the shared 12-eval cap.
+    // Preserves prior successful route repairs on all unrelated pairs (№17) and enforces per-boundary safety.
     if (
       !curInspection.clean &&
       !disableContextualSwaps &&
       contextPlanEvals < MAX_CONTEXT_EVALS_PER_WORD
     ) {
-      const defectiveTokens = new Set<number>();
+      // Order defective tokens by highest defect severity first, keeping all independent defective pairs reachable
+      const tokenSeverity = new Map<number, number>();
       for (const d of curInspection.defects) {
-        defectiveTokens.add(d.pairIndex);
-        defectiveTokens.add(d.pairIndex + 1);
+        tokenSeverity.set(d.pairIndex, Math.max(tokenSeverity.get(d.pairIndex) ?? 0, d.severity));
+        tokenSeverity.set(
+          d.pairIndex + 1,
+          Math.max(tokenSeverity.get(d.pairIndex + 1) ?? 0, d.severity)
+        );
       }
+      const orderedDefectiveTokens = [...tokenSeverity.keys()].sort(
+        (a, b) => (tokenSeverity.get(b) ?? 0) - (tokenSeverity.get(a) ?? 0) || a - b
+      );
       const bestShiftSum = bestShifts.reduce((a, b) => a + b, 0);
 
-      for (const tokenIdx of [...defectiveTokens].sort((a, b) => a - b)) {
+      for (const tokenIdx of orderedDefectiveTokens) {
         if (curInspection.clean || contextPlanEvals >= MAX_CONTEXT_EVALS_PER_WORD) break;
         const tok = tokens[tokenIdx];
         if (!tok || tok.kind !== 'char' || lockedChars?.has(tok.text)) continue;
+
+        // Skip if neither adjacent seam still has a defect
+        const hasAdjacentDefect = curInspection.defects.some(
+          (d) => d.pairIndex === tokenIdx - 1 || d.pairIndex === tokenIdx
+        );
+        if (!hasAdjacentDefect) continue;
+
+        const affectedPairs = new Set<number>();
+        if (tokenIdx > 0) affectedPairs.add(tokenIdx - 1);
+        if (tokenIdx < n - 1) affectedPairs.add(tokenIdx);
 
         const alts = getCompatibleTrajectoryAlternatives(
           bank,
@@ -3787,10 +3840,16 @@ export function optimizeWordTrajectorySpacing(
             tokenPlans,
             belowU: candBelowU,
           });
+          // Preserve earlier successful route repairs on all pairs NOT touching tokenIdx! (№17)
+          const preservedOverrides = filterRouteOverridesExcludingPairs(
+            bestRouteOverrides,
+            affectedPairs
+          );
           const candEval = evaluateWordPlacement(
             candGeom.placed,
             bank.style.cursiveJoin,
-            bestShifts
+            bestShifts,
+            preservedOverrides
           );
           const candBounds = computePlacedWordInkBoundsMm(
             candGeom.placed,
@@ -3809,7 +3868,9 @@ export function optimizeWordTrajectorySpacing(
             route: candEval.route,
             cursiveJoin: bank.style.cursiveJoin,
             openTailFlags: openTailFlagsFor(candGlyphs),
+            forcedLiftPairs: preservedOverrides?.forcedLiftPairs,
           });
+          diagnosticProbeCalls += candInsp.diagnosticProbeCalls;
 
           const safeBounds =
             (!bestFitsLeftBound || candFitsLeft) && (!bestFitsRightBound || candFitsRight);
@@ -3818,16 +3879,19 @@ export function optimizeWordTrajectorySpacing(
             candEval.loopIntersections <= bestEval.loopIntersections &&
             candEval.descenderCollision <= bestEval.descenderCollision + 0.01 &&
             candEval.collisionScore <= bestEval.collisionScore + 0.01;
-          const strictQualityGain =
-            candInsp.invadedCounterCount <= curInspection.invadedCounterCount &&
-            candInsp.totalSeverity < curInspection.totalSeverity - 0.5 &&
-            candInsp.defects.length <= curInspection.defects.length;
+          const safeQualityGain = isQualityRepairAcceptanceSafe({
+            baseline: routeRepair.inspectionBefore,
+            incumbent: curInspection,
+            candidate: candInsp,
+            allowedModifiedPairs: affectedPairs,
+            minSeverityGain: 0.5,
+          });
 
-          if (safeBounds && safeConflicts && strictQualityGain) {
+          if (safeBounds && safeConflicts && safeQualityGain) {
             bestGlyphs = candGlyphs;
             curGeom = candGeom;
             bestEval = candEval;
-            bestRouteOverrides = undefined;
+            bestRouteOverrides = preservedOverrides;
             bestCursorMm = candGeom.cursorAdvanceMm;
             bestLeftMm = candBounds.leftMm;
             bestRightMm = candBounds.rightMm;
@@ -3844,6 +3908,8 @@ export function optimizeWordTrajectorySpacing(
       }
     }
 
+    runtimeSpacingStats.diagnosticProbeCalls += diagnosticProbeCalls;
+
     qualityDiagnostics = {
       defectCountBefore: routeRepair.inspectionBefore.defects.length,
       defectCountAfter: curInspection.defects.length,
@@ -3851,6 +3917,7 @@ export function optimizeWordTrajectorySpacing(
       rolledBackAttempts,
       routeRetryCount: routeRepair.routeRetryCount,
       formRepairEvals,
+      diagnosticProbeCalls,
       unresolvedDefectKinds: curInspection.defects.map((d) => d.kind),
       intentionalLiftCount: curInspection.intentionalLiftPairs.length,
       connectedPairCount: curInspection.connectedPairs.length,
